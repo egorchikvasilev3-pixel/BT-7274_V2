@@ -487,13 +487,18 @@ class SettingsScreen(QWidget):
         scroll.setWidgetResizable(True)
         scroll.setFrameShape(QFrame.Shape.NoFrame)
         scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
-        scroll.setStyleSheet("QScrollArea { background: transparent; border: none; }")
+        scroll.setStyleSheet(
+            "QScrollArea { background: transparent; border: none; }"
+            " QScrollBar:vertical { background: rgba(8, 20, 34, 120); width: 8px; margin: 0; }"
+            " QScrollBar::handle:vertical { background: rgba(77, 184, 255, 110); border-radius: 4px; }"
+            " QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical { height: 0; }"
+        )
         content = QWidget()
         content.setStyleSheet("background: transparent;")
         root = QVBoxLayout(content)
         scroll.setWidget(content)
         outer.addWidget(scroll, 1)
-        root.setContentsMargins(18, 12, 18, 12)
+        root.setContentsMargins(16, 12, 12, 12)
         root.setSpacing(6)
 
         root.addWidget(create_title("НАСТРОЙКИ ПИЛОТА", 13))
@@ -514,6 +519,7 @@ class SettingsScreen(QWidget):
 
         self.browser_combo = self._add_field(root, "БРАУЗЕР")
         self.browser_info = QLabel("")
+        self.browser_info.setWordWrap(True)
         self.browser_info.setStyleSheet(
             f"color: {MUTED_GREY}; background: transparent;"
             " font-family: Consolas; font-size: 7pt; padding-left: 150px;"
@@ -585,6 +591,13 @@ class SettingsScreen(QWidget):
         combo = QComboBox()
         combo.setFixedHeight(30)
         combo.setCursor(Qt.PointingHandCursor)
+        # Длинные названия устройств не должны распирать экран: комбо сжимается,
+        # а полный текст виден в выпадающем списке.
+        combo.setSizeAdjustPolicy(
+            QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon
+        )
+        combo.setMinimumContentsLength(12)
+        combo.setMinimumWidth(140)
         return combo
 
     def _add_field(self, root, caption):
