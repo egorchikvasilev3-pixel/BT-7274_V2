@@ -7,6 +7,7 @@ from __future__ import annotations
 import asyncio
 import concurrent.futures
 import ctypes
+import ctypes.wintypes
 import hashlib
 import importlib
 import importlib.util
@@ -30,7 +31,20 @@ from pathlib import Path
 from typing import Any, Callable, Iterable, Sequence
 from urllib.parse import urlsplit
 
+import audio_devices
+import cache_maintenance
 import preferences
+from version import __version__
+
+try:
+    import asr_sherpa
+except Exception:  # noqa: BLE001 - быстрый ASR опционален
+    asr_sherpa = None
+
+try:
+    import wake_word
+except Exception:  # noqa: BLE001 - активация голосом опциональна
+    wake_word = None
 
 if getattr(sys, "frozen", False):
     BASE_DIR = Path(sys.executable).resolve().parent
@@ -42,16 +56,21 @@ TTS_CACHE_DIR = BASE_DIR / "bt_voice_cache"
 SHOTS_DIR = BASE_DIR / "shots"
 CLIPS_DIR = BASE_DIR / "clips"
 DATA_DIR = BASE_DIR / "data"
+REQUIREMENTS_PATH = BASE_DIR / "requirements.txt"
 NOTES_PATH = DATA_DIR / "notes.txt"
 CHAT_HISTORY_PATH = BASE_DIR / "chat_history.txt"
 SHUTDOWN_REQUEST_PATH = DATA_DIR / "shutdown.request"
+LISTEN_REQUEST_PATH = DATA_DIR / "listen.request"
 USER_TOOLS_PATH = DATA_DIR / "user_tools.json"
 CHAT_HISTORY_HEADER = "# Журнал синхронизации БТ-7274\n"
 CHAT_HISTORY_MAX_BYTES = 512 * 1024
 CHAT_HISTORY_KEEP_LINES = 400
 
 APP_NAME = "BT-7274"
-APP_VERSION = "2.1.0"
+APP_VERSION = __version__
+# На Windows без режима разработчика HF-кэш не умеет симлинки и сыплет
+# предупреждениями в журнал — они не мешают работе.
+os.environ.setdefault("HF_HUB_DISABLE_SYMLINKS_WARNING", "1")
 OVERLAY_WIDTH = 380
 OVERLAY_HEIGHT = 370
 OVERLAY_CARD_WIDTH = 320
@@ -68,8 +87,33 @@ OVERLAY_FRAME_MS = max(16, int(round(1000 / OVERLAY_FPS)))
 OLLAMA_URL = "http://localhost:11434/api/chat"
 OLLAMA_PS_URL = "http://localhost:11434/api/ps"
 OLLAMA_GENERATE_URL = "http://localhost:11434/api/generate"
-OLLAMA_MODEL = "llama3.2:3b"
-OLLAMA_KEEP_ALIVE = os.environ.get("BT7274_OLLAMA_KEEP_ALIVE", "5m")
+OLLAMA_MODEL = (
+    os.environ.get("BT7274_OLLAMA_MODEL", "llama3.2:3b").strip() or "llama3.2:3b"
+)
+OLLAMA_KEEP_ALIVE = os.environ.get("BT7274_OLLAMA_KEEP_ALIVE", "30m")
+try:
+    OLLAMA_NUM_PREDICT = int(os.environ.get("BT7274_OLLAMA_NUM_PREDICT", "120") or 120)
+except ValueError:
+    OLLAMA_NUM_PREDICT = 120
+OLLAMA_NUM_PREDICT = max(48, min(400, OLLAMA_NUM_PREDICT))
+# Окно контекста: слишком маленькое молча обрезает промпт, поэтому задаём явно.
+try:
+    OLLAMA_NUM_CTX = int(os.environ.get("BT7274_OLLAMA_NUM_CTX", "8192") or 8192)
+except ValueError:
+    OLLAMA_NUM_CTX = 8192
+OLLAMA_NUM_CTX = max(2048, min(32768, OLLAMA_NUM_CTX))
+# Грубая оценка «символы ≈ токены × 3» для бюджета истории.
+OLLAMA_CHARS_PER_TOKEN = 3
+OLLAMA_HISTORY_CHAR_BUDGET = max(
+    1200, int(OLLAMA_NUM_CTX * OLLAMA_CHARS_PER_TOKEN * 0.5)
+)
+try:
+    OLLAMA_REQUEST_TIMEOUT = float(
+        os.environ.get("BT7274_OLLAMA_TIMEOUT", "120") or 120
+    )
+except ValueError:
+    OLLAMA_REQUEST_TIMEOUT = 120.0
+OLLAMA_REQUEST_TIMEOUT = max(30.0, min(300.0, OLLAMA_REQUEST_TIMEOUT))
 try:
     OLLAMA_CONVERSATION_TURNS = int(
         os.environ.get("BT7274_CONVERSATION_TURNS", "8") or 8
@@ -79,8 +123,20 @@ except ValueError:
 OLLAMA_CONVERSATION_TURNS = max(0, min(24, OLLAMA_CONVERSATION_TURNS))
 
 WHISPER_GPU_MODEL = "small"
-WHISPER_CPU_MODEL = "small"
+# Быстрый ASR на sherpa-onnx (GigaAM/Parakeet) — опционально, по наличию модели.
+ASR_MODE = os.environ.get("BT7274_ASR", "auto").strip().lower()
+if ASR_MODE not in {"auto", "whisper", "sherpa"}:
+    ASR_MODE = "auto"
+WHISPER_CPU_MODEL = os.environ.get("BT7274_WHISPER_MODEL", "small").strip() or "small"
 WHISPER_CPU_FALLBACK_MODEL = "base"
+WHISPER_MODEL_DIR = BASE_DIR / "models" / "whisper"
+WHISPER_MODEL_APPROX_MB = {
+    "tiny": 75,
+    "base": 145,
+    "small": 470,
+    "medium": 1500,
+    "large-v3": 3100,
+}
 WHISPER_GPU_COMPUTE_TYPE = "float16"
 WHISPER_CPU_COMPUTE_TYPE = "int8"
 WHISPER_INITIAL_PROMPT = (
@@ -107,22 +163,56 @@ TTS_RECEIVE_TIMEOUT = 60
 TTS_UNAVAILABLE_COOLDOWN = 60.0
 OLLAMA_TAGS_URL = "http://localhost:11434/api/tags"
 OLLAMA_LAUNCH_TIMEOUT = 20.0
-VOICE_FILTER_VERSION = "vanguard-v4"
+VOICE_FILTER_VERSION = "vanguard-v5-clean"
 LOCAL_TTS_URL = (
     os.environ.get("BT7274_LOCAL_TTS_URL", "http://127.0.0.1:8765").strip().rstrip("/")
 )
 LOCAL_TTS_VARIANT = os.environ.get("BT7274_LOCAL_TTS_VARIANT", "mild").strip().lower()
 if LOCAL_TTS_VARIANT not in {"raw", "mild", "vanguard"}:
     LOCAL_TTS_VARIANT = "mild"
-LOCAL_TTS_VERSION = "piper-bt7274-ru-medium-v3-clear-calm"
+# Профиль окраски должен входить в ключ кэша: иначе после смены профиля
+# приложение отдавало бы старые WAV из bt_voice_cache и голос не менялся.
+LOCAL_TTS_PROFILE = os.environ.get("BT7274_VOICE_PROFILE", "clean").strip().lower()
+if LOCAL_TTS_PROFILE not in {"classic", "clean", "presence"}:
+    LOCAL_TTS_PROFILE = "clean"
+LOCAL_TTS_VERSION = f"piper-bt7274-ru-clean-v5-{LOCAL_TTS_PROFILE}"
 LOCAL_TTS_MODE = os.environ.get("BT7274_LOCAL_TTS", "auto").strip().lower()
 LOCAL_TTS_ENABLED = LOCAL_TTS_MODE not in {"0", "false", "off", "no", "disabled"}
+# Строго локальный режим: без облачного fallback. Полезен для офлайн-машин,
+# но при сбое сайдкара БТ останется без голоса — поэтому по умолчанию выключен.
+LOCAL_TTS_ONLY = os.environ.get("BT7274_LOCAL_TTS_ONLY", "0").strip().lower() in {
+    "1",
+    "true",
+    "yes",
+    "on",
+}
+# Полный офлайн: облачный Edge TTS не используется вовсе.
+OFFLINE_MODE = os.environ.get("BT7274_OFFLINE", "0").strip().lower() in {
+    "1",
+    "true",
+    "yes",
+    "on",
+}
+CLOUD_TTS_ENABLED = not OFFLINE_MODE and os.environ.get(
+    "BT7274_CLOUD_TTS", "1"
+).strip().lower() not in {
+    "0",
+    "false",
+    "off",
+    "no",
+}
 LOCAL_TTS_AUTOSTART = os.environ.get(
     "BT7274_LOCAL_TTS_AUTOSTART", "1"
 ).strip().lower() not in {"0", "false", "off", "no"}
 LOCAL_TTS_CONNECT_TIMEOUT = 2.0
-LOCAL_TTS_READ_TIMEOUT = 240.0
-LOCAL_TTS_START_TIMEOUT = 75.0
+try:
+    LOCAL_TTS_READ_TIMEOUT = float(
+        os.environ.get("BT7274_LOCAL_TTS_TIMEOUT", "60") or 60
+    )
+except ValueError:
+    LOCAL_TTS_READ_TIMEOUT = 60.0
+LOCAL_TTS_READ_TIMEOUT = max(10.0, min(240.0, LOCAL_TTS_READ_TIMEOUT))
+LOCAL_TTS_START_TIMEOUT = 45.0
 LOCAL_TTS_HEALTH_TTL = 20.0
 try:
     LOCAL_TTS_PORT = urlsplit(LOCAL_TTS_URL).port or 8765
@@ -139,6 +229,12 @@ INSTANCE_LOCK_PATH = BASE_DIR / ".bt7274.lock"
 AUDIO_SAMPLE_RATE = 16000
 MIC_BLOCKSIZE = 1024
 MAX_RECORD_SECONDS = 45
+# VAD: порог речи относительно шумового пола и минимальная длина речи.
+VAD_MIN_RMS = 0.008
+VAD_SPEECH_FACTOR = 3.0
+VAD_MIN_SPEECH_SECONDS = 0.25
+VAD_DEFAULT_SILENCE = 1.5
+VAD_MAX_SILENCE = 3.0
 SCREENSHOT_PREFIX = "bt_screenshot"
 VIDEO_PREFIX = "bt_highlight"
 SCREENSHOT_PREFIXES = (SCREENSHOT_PREFIX, "screenshot_")
@@ -582,6 +678,12 @@ LOCAL_DATE_RE = re.compile(
     r"какой\s+сегодня\s+(?:день|число)|сегодняшн\w*\s+дата)\b",
     re.IGNORECASE,
 )
+LOCAL_VOICE_DIAG_RE = re.compile(
+    r"\b(?:диагностик\w*\s+голос\w*|провер\w*\s+(?:голос\w*|озвучк\w*|tts)|"
+    r"голосов\w*\s+канал\w*|почему\s+(?:ты\s+)?молчиш\w*|"
+    r"что\s+с\s+голосом)\b",
+    re.IGNORECASE,
+)
 LOCAL_CLIPBOARD_READ_RE = re.compile(
     r"\b(?:что|покажи|прочитай|озвучь)\b.*\bбуфер\w*(?:\s+обмена)?\b|"
     r"\bбуфер\w*\s+обмена\b",
@@ -798,7 +900,8 @@ def configure_logging() -> None:
         )
         file_handler.setFormatter(formatter)
         LOG.addHandler(file_handler)
-    except Exception:
+    except OSError:
+        # Нет прав на logs/ или диск переполнен — остаётся stderr-хендлер ниже.
         pass
     if sys.stderr is not None:
         stream_handler = logging.StreamHandler(sys.stderr)
@@ -819,7 +922,7 @@ def show_fatal_message(message: str) -> None:
                 0x00000010,
             )
             return
-        except Exception:
+        except (AttributeError, OSError):
             pass
     if sys.stderr is not None:
         print(message, file=sys.stderr)
@@ -832,6 +935,37 @@ def module_is_available(module_name: str) -> bool:
         return False
 
 
+def _normalize_package(name: str) -> str:
+    """Приводит имя пакета к виду PEP 503: минусы и точки — один дефис."""
+    return re.sub(r"[-_.]+", "-", (name or "").strip()).lower()
+
+
+def requirement_specs() -> dict[str, str]:
+    """
+    Читает requirements.txt и возвращает {нормализованное_имя: «имя==версия»}.
+
+    Нужен, чтобы автоустановка ставила те же версии, что и ручная установка,
+    а не самые свежие из PyPI.
+    """
+    specs: dict[str, str] = {}
+    try:
+        raw = REQUIREMENTS_PATH.read_text(encoding="utf-8", errors="ignore")
+    except OSError:
+        LOG.warning(
+            "requirements.txt не найден (%s): версии зависимостей не зафиксированы",
+            REQUIREMENTS_PATH,
+        )
+        return specs
+    for raw_line in raw.splitlines():
+        line = raw_line.split("#", 1)[0].strip()
+        if not line or line.startswith("-") or ";" in line:
+            continue
+        name = re.split(r"[<>=!~\[@\s]", line, maxsplit=1)[0].strip()
+        if name:
+            specs[_normalize_package(name)] = line.replace(" ", "")
+    return specs
+
+
 def lower_current_thread_priority() -> None:
     """Понижает приоритет фонового прогрева, чтобы старт не подтормаживал систему."""
     if os.name != "nt":
@@ -839,8 +973,8 @@ def lower_current_thread_priority() -> None:
     try:
         kernel32 = ctypes.windll.kernel32
         kernel32.SetThreadPriority(kernel32.GetCurrentThread(), -1)
-    except Exception:
-        pass
+    except (AttributeError, OSError):
+        LOG.debug("Не удалось понизить приоритет потока прогрева", exc_info=True)
 
 
 def hidden_subprocess_kwargs() -> dict[str, Any]:
@@ -898,14 +1032,18 @@ def ensure_dependencies() -> None:
     if not missing:
         LOG.info("Все зависимости уже установлены")
         return
+    # Версии берём из requirements.txt, чтобы не смешивать «сегодняшние» пакеты
+    # с протестированным набором. Без файла ставим как раньше — без пина.
+    specs = requirement_specs()
     for module_name, package_name in missing:
-        LOG.info("Установка зависимости: %s (%s)", package_name, module_name)
+        target = specs.get(_normalize_package(package_name), package_name)
+        LOG.info("Установка зависимости: %s (%s)", target, module_name)
         command = [
             "install",
             "--disable-pip-version-check",
             "--no-input",
             "--quiet",
-            package_name,
+            target,
         ]
         result = run_pip(command)
         if result.returncode != 0:
@@ -999,6 +1137,13 @@ def strip_wake_name(text: str) -> str:
         if updated == value:
             break
         value = updated
+    # «Би-Ти семь два семь четыре» — срезаем проговорённый номер позывного.
+    value = re.sub(
+        r"^(?:семь\s+два\s+семь\s+четыре|72[\s-]*74|7274)\b[\s,.:;!?—-]*",
+        "",
+        value,
+        flags=re.IGNORECASE,
+    ).strip()
     return value
 
 
@@ -1319,6 +1464,15 @@ def _tts_quantity_words(token: str, forms: tuple[str, str, str]) -> str:
     return f"{_tts_num_token_words(value)} {_tts_plural_form(number, forms)}"
 
 
+LATIN_LETTER_NAMES = {
+    "A": "а", "B": "бэ", "C": "цэ", "D": "дэ", "E": "е", "F": "эф",
+    "G": "жэ", "H": "аш", "I": "и", "J": "джей", "K": "ка", "L": "эль",
+    "M": "эм", "N": "эн", "O": "о", "P": "пэ", "Q": "кю", "R": "эр",
+    "S": "эс", "T": "тэ", "U": "у", "V": "вэ", "W": "дабл-ю", "X": "икс",
+    "Y": "игрек", "Z": "зэд",
+}
+
+
 def prepare_text_for_tts(text: str) -> str:
     """Нормализует текст для чёткого произношения Piper/espeak."""
     value = clean_display_text(text)
@@ -1378,6 +1532,43 @@ def prepare_text_for_tts(text: str) -> str:
             value,
             flags=re.IGNORECASE,
         )
+    # Время: 22:10 -> двадцать два часа десять минут.
+    def _time_ru(match: re.Match[str]) -> str:
+        hours, minutes = int(match.group(1)), int(match.group(2))
+        if hours > 23 or minutes > 59:
+            return match.group(0)
+        if hours == 0 and minutes:
+            return _tts_quantity_words(
+                str(minutes), ("минута", "минуты", "минут")
+            )
+        spoken = _tts_quantity_words(str(hours), ("час", "часа", "часов"))
+        if minutes:
+            spoken += " " + _tts_quantity_words(
+                str(minutes), ("минута", "минуты", "минут")
+            )
+        return spoken
+
+    value = re.sub(r"\b([01]?\d|2[0-3]):([0-5]\d)\b", _time_ru, value)
+    # Диск C: -> диск цэ.
+    value = re.sub(
+        r"\b([A-Za-z]):(?=\s|$)",
+        lambda m: "диск " + LATIN_LETTER_NAMES.get(m.group(1).upper(), m.group(1)),
+        value,
+    )
+    # Одиночные латинские буквы: титан X -> титан икс.
+    value = re.sub(
+        r"(?<![\w])[A-Za-z](?![\w])",
+        lambda m: LATIN_LETTER_NAMES.get(m.group(0).upper(), m.group(0)),
+        value,
+    )
+    # «Диск C:» уже содержит слово «диск» — не дублируем его.
+    value = re.sub(r"\bдиск\s+диск\s+", "диск ", value, flags=re.IGNORECASE)
+    for abbreviation, spoken in (
+        (r"\bт\.\s*д\.", "так далее"),
+        (r"\bт\.\s*п\.", "тому подобное"),
+        (r"\bт\.\s*е\.", "то есть"),
+    ):
+        value = re.sub(abbreviation, spoken, value, flags=re.IGNORECASE)
     # Версии: v2.2.0 -> два точка два точка ноль.
     value = re.sub(
         r"\b[vV](\d+(?:\.\d+)+)\b",
@@ -1471,6 +1662,25 @@ def clean_display_text(text: str) -> str:
     return value
 
 
+SPEECH_UNSAFE_RE = re.compile(r"[^0-9A-Za-zА-Яа-яЁё\s.,!?;:—–-]+")
+
+
+def simplify_speech_text(text: str) -> str:
+    """
+    Упрощает фразу до символов, которые Piper точно произнесёт.
+
+    Срабатывает как вторая попытка, если сайдкар вернул 422 или пустое аудио:
+    эмодзи, математика, редкие символы и разметка выбрасываются.
+    """
+    value = SPEECH_UNSAFE_RE.sub(" ", text or "")
+    value = re.sub(r"\s+", " ", value)
+    value = re.sub(r"^[\s.,;:—–-]+", "", value)
+    value = re.sub(r"[\s.,;:—–-]+$", "", value)
+    if len(value) < 2 or not re.search(r"[A-Za-zА-Яа-яЁё]", value):
+        return ""
+    return value
+
+
 def append_chat_history(speaker: str, text: str) -> None:
     """Дописывает реплику в chat_history.txt для экрана истории лаунчера."""
     clean_text = " ".join(str(text or "").split())
@@ -1555,7 +1765,7 @@ def read_wav_file(path: Path) -> tuple[np.ndarray, int] | None:
             dtype="float32",
             always_2d=False,
         )
-    except Exception:
+    except (OSError, RuntimeError, ValueError):
         LOG.exception("Не удалось прочитать голосовой кэш %s", path)
         return None
     audio = np.asarray(loaded, dtype=np.float32)
@@ -2027,20 +2237,105 @@ def prepare_audio(audio: np.ndarray, sample_rate: int) -> np.ndarray:
     return np.ascontiguousarray(samples, dtype=np.float32)
 
 
+class SpeechActivityMonitor:
+    """
+    Живая оценка речевой активности по блокам микрофона.
+
+    Нужна для двух вещей: автоматически останавливать запись после паузы
+    (VAD-эндпоинтинг вместо удержания клавиши) и понимать, говорит ли пилот.
+    Работает на NumPy без внешних моделей: RMS-порог и адаптивный шумовой пол.
+    """
+
+    def __init__(self, silence_seconds: float = VAD_DEFAULT_SILENCE) -> None:
+        self._lock = threading.Lock()
+        self._sample_rate = AUDIO_SAMPLE_RATE
+        self._silence_limit = max(0.3, float(silence_seconds))
+        self._noise_floor = 0.01
+        self._speech_seconds = 0.0
+        self._silence_seconds = 0.0
+        self._peak = 0.0
+        self._speech_seen = False
+
+    def reset(self, sample_rate: int) -> None:
+        with self._lock:
+            self._sample_rate = max(8000, int(sample_rate))
+            # 0.0 — фон ещё не измерен: первый блок задаёт стартовую оценку.
+            self._noise_floor = 0.0
+            self._speech_seconds = 0.0
+            self._silence_seconds = 0.0
+            self._peak = 0.0
+            self._speech_seen = False
+
+    def feed(self, chunk: np.ndarray) -> None:
+        """Скармливает один блок микрофона (вызывается из аудиопотока)."""
+        samples = np.asarray(chunk, dtype=np.float32).reshape(-1)
+        if samples.size == 0:
+            return
+        rms = float(np.sqrt(np.mean(np.square(samples)) + 1e-12))
+        duration = samples.size / float(self._sample_rate)
+        with self._lock:
+            if self._noise_floor <= 0.0:
+                # Стартовую оценку ограничиваем: если первый блок — уже речь,
+                # фон не должен «съесть» её целиком.
+                self._noise_floor = min(rms, 0.02) or 0.005
+            threshold = max(VAD_MIN_RMS, self._noise_floor * VAD_SPEECH_FACTOR)
+            self._peak = max(self._peak, rms)
+            if rms < self._noise_floor:
+                self._noise_floor = 0.85 * self._noise_floor + 0.15 * rms
+            elif rms < self._noise_floor * 3.0:
+                # Похоже на ровный фон (вентилятор, улица) — подтягиваем оценку
+                # шума вверх, но медленно, чтобы не «выучить» речь как шум.
+                self._noise_floor = 0.98 * self._noise_floor + 0.02 * rms
+            if rms >= threshold:
+                self._speech_seconds += duration
+                self._silence_seconds = 0.0
+                if self._speech_seconds >= VAD_MIN_SPEECH_SECONDS:
+                    self._speech_seen = True
+            else:
+                self._silence_seconds += duration
+
+    @property
+    def snapshot(self) -> tuple[bool, float, float]:
+        """(была ли речь, секунды тишины, секунды речи)."""
+        with self._lock:
+            return self._speech_seen, self._silence_seconds, self._speech_seconds
+
+    def should_auto_stop(self, silence_limit: float | None = None) -> bool:
+        """True, если пилот уже говорил и затем замолчал дольше лимита."""
+        limit = self._silence_limit if silence_limit is None else silence_limit
+        seen, silence, _ = self.snapshot
+        return seen and silence >= max(0.3, float(limit))
+
+
 class AudioRecorder:
     def __init__(self) -> None:
-        self._lock = threading.Lock()
+        self._lock = threading.RLock()
         self._stream: Any = None
         self._chunks: queue.Queue[np.ndarray] | None = None
         self._sample_rate = AUDIO_SAMPLE_RATE
         self._active = False
+        self._device_label = "системное устройство по умолчанию"
+        self._activity = SpeechActivityMonitor()
+
+    @property
+    def activity(self) -> SpeechActivityMonitor:
+        return self._activity
 
     @property
     def active(self) -> bool:
         with self._lock:
             return self._active
 
-    def _build_stream(self, chunk_queue: queue.Queue[np.ndarray], rate: int) -> Any:
+    @property
+    def device_label(self) -> str:
+        return self._device_label
+
+    def _build_stream(
+        self,
+        chunk_queue: queue.Queue[np.ndarray],
+        rate: int,
+        device: int | None,
+    ) -> Any:
         def callback(indata: np.ndarray, frames: int, time_info: Any, status: Any) -> None:
             if status:
                 LOG.debug("Статус входного аудиопотока: %s", status)
@@ -2048,61 +2343,108 @@ class AudioRecorder:
                 chunk_queue.put_nowait(indata.copy())
             except Exception:
                 LOG.exception("Не удалось сохранить аудиоблок")
+            self._activity.feed(indata)
 
         return sd.InputStream(
             samplerate=rate,
             channels=1,
             dtype="float32",
             blocksize=MIC_BLOCKSIZE,
+            device=device,
             callback=callback,
         )
+
+    @staticmethod
+    def _microphone_setting() -> str:
+        override = os.environ.get("BT7274_MIC_DEVICE", "").strip()
+        if override:
+            return override
+        try:
+            return str(
+                preferences.load_settings(BASE_DIR).get("microphone", "auto")
+                or "auto"
+            )
+        except Exception:
+            LOG.exception("Не удалось прочитать настройку микрофона")
+            return "auto"
+
+    @staticmethod
+    def _stream_candidates(setting: str) -> list[tuple[int | None, str]]:
+        """Устройства в порядке приоритета: выбранное, системное, остальные."""
+        candidates: list[tuple[int | None, str]] = []
+        seen: set[int] = set()
+        try:
+            index, label = audio_devices.resolve_input_device(setting)
+        except Exception:
+            LOG.exception("Не удалось определить микрофон")
+            index, label = None, "системное устройство по умолчанию"
+        if index is not None:
+            candidates.append((index, label))
+            seen.add(index)
+        try:
+            default_index = audio_devices.default_input_index()
+        except Exception:
+            default_index = None
+        if default_index is not None and default_index not in seen:
+            candidates.append((default_index, "системный микрофон"))
+            seen.add(default_index)
+        try:
+            devices = audio_devices.list_input_devices()
+        except Exception:
+            LOG.exception("Не удалось перечислить устройства записи")
+            devices = []
+        for device in devices:
+            if device.index in seen or audio_devices.is_virtual_name(device.name):
+                continue
+            candidates.append((device.index, device.label))
+            seen.add(device.index)
+        if not candidates:
+            candidates.append((None, "системное устройство по умолчанию"))
+        return candidates
 
     def start(self) -> None:
         with self._lock:
             if self._active:
                 return
             chunk_queue: queue.Queue[np.ndarray] = queue.Queue()
-            stream = None
-            rate = AUDIO_SAMPLE_RATE
-            first_error: Exception | None = None
-            try:
-                stream = self._build_stream(chunk_queue, AUDIO_SAMPLE_RATE)
-                stream.start()
-            except Exception as error:
-                first_error = error
-                if stream is not None:
-                    try:
-                        stream.close()
-                    except Exception:
-                        pass
-                stream = None
+            setting = self._microphone_setting()
+            candidates = self._stream_candidates(setting)
+            errors: list[str] = []
+            for device, label in candidates:
+                rates: list[int] = [AUDIO_SAMPLE_RATE]
                 try:
-                    device_info = sd.query_devices(kind="input")
-                    native_rate = int(round(float(device_info["default_samplerate"])))
+                    info = sd.query_devices(device, kind="input")
+                    native_rate = int(round(float(info.get("default_samplerate") or 0)))
                 except Exception:
                     native_rate = 0
-                if native_rate <= 0:
-                    raise RecordingError(
-                        "Микрофон недоступен. Проверьте устройство записи Windows."
-                    ) from first_error
-                try:
-                    stream = self._build_stream(chunk_queue, native_rate)
-                    stream.start()
-                    rate = native_rate
-                except Exception as second_error:
-                    if stream is not None:
-                        try:
-                            stream.close()
-                        except Exception:
-                            pass
-                    raise RecordingError(
-                        "Микрофон не открылся. Проверьте доступ к устройству записи."
-                    ) from second_error
-            self._stream = stream
-            self._chunks = chunk_queue
-            self._sample_rate = rate
-            self._active = True
-            LOG.info("Запись открыта на %s Гц", rate)
+                if native_rate > 0 and native_rate not in rates:
+                    rates.append(native_rate)
+                for rate in rates:
+                    stream = None
+                    try:
+                        stream = self._build_stream(chunk_queue, rate, device)
+                        stream.start()
+                    except Exception as error:
+                        errors.append(f"{label} @ {rate} Гц: {error}")
+                        if stream is not None:
+                            try:
+                                stream.close()
+                            except Exception:
+                                pass
+                        continue
+                    self._stream = stream
+                    self._chunks = chunk_queue
+                    self._sample_rate = rate
+                    self._active = True
+                    self._device_label = label
+                    self._activity.reset(rate)
+                    LOG.info("Запись открыта: %s, %s Гц", label, rate)
+                    return
+            detail = "; ".join(errors[-3:]) if errors else "нет доступных устройств"
+            raise RecordingError(
+                "Микрофон не открылся. Выберите гарнитуру в настройках "
+                f"командного центра. Детали: {detail}"
+            )
 
     def stop(self) -> tuple[np.ndarray, int]:
         with self._lock:
@@ -2191,12 +2533,8 @@ class WhisperEngine:
                     threads,
                 )
                 try:
-                    self._model = WhisperModel(
-                        model_name,
-                        device=device,
-                        compute_type=compute_type,
-                        cpu_threads=threads,
-                        num_workers=1,
+                    self._model = self._create_model(
+                        model_name, device, compute_type, threads
                     )
                 except Exception as error:
                     last_error = error
@@ -2217,8 +2555,89 @@ class WhisperEngine:
                     LOG.info("Whisper работает на CPU: %s/%s", model_name, compute_type)
                 return self._model
             raise SpeechRecognitionError(
-                "Не удалось загрузить модель Whisper. Проверьте локальный кэш модели."
+                "Не удалось загрузить модель распознавания Whisper. "
+                f"Проверьте интернет или положите модель в {WHISPER_MODEL_DIR}. "
+                "Подробности — logs\\bt7274.log."
             ) from last_error
+
+    def model_present(self) -> bool:
+        """Проверяет, что модель распознавания скачана полностью (веса на месте)."""
+        try:
+            if not WHISPER_MODEL_DIR.is_dir():
+                return False
+            for cache_dir in WHISPER_MODEL_DIR.glob("models--*"):
+                snapshots = cache_dir / "snapshots"
+                if not snapshots.is_dir():
+                    continue
+                for weights in snapshots.glob("*/model.bin"):
+                    try:
+                        if weights.stat().st_size > 10 * 1024 * 1024:
+                            return True
+                    except OSError:
+                        continue
+        except OSError:
+            LOG.debug("Не удалось проверить папку моделей Whisper", exc_info=True)
+        return False
+
+    def _create_model(
+        self,
+        model_name: str,
+        device: str,
+        compute_type: str,
+        threads: int,
+    ) -> WhisperModel:
+        """
+        Загружает модель Whisper: сначала строго из локальной папки, затем из сети.
+
+        Такой порядок даёт автономность: на машине без интернета уже
+        установленный БТ работает, а загрузка не начинается незаметно.
+        """
+        try:
+            WHISPER_MODEL_DIR.mkdir(parents=True, exist_ok=True)
+        except OSError:
+            LOG.debug("Не удалось создать папку моделей Whisper", exc_info=True)
+        try:
+            return WhisperModel(
+                model_name,
+                device=device,
+                compute_type=compute_type,
+                cpu_threads=threads,
+                num_workers=1,
+                download_root=str(WHISPER_MODEL_DIR),
+                local_files_only=True,
+            )
+        except Exception as local_error:
+            if OFFLINE_MODE:
+                raise SpeechRecognitionError(
+                    "Модель распознавания не найдена локально, а офлайн-режим "
+                    f"(BT7274_OFFLINE=1) запрещает загрузку. Положите модель в {WHISPER_MODEL_DIR}."
+                ) from local_error
+            approximate_mb = WHISPER_MODEL_APPROX_MB.get(model_name, "сотни")
+            LOG.warning(
+                "Whisper %s: локальной копии нет, загружаю из интернета (~%s МБ). "
+                "Для офлайн-работы модель должна лежать в %s",
+                model_name,
+                approximate_mb,
+                WHISPER_MODEL_DIR,
+            )
+            try:
+                return WhisperModel(
+                    model_name,
+                    device=device,
+                    compute_type=compute_type,
+                    cpu_threads=threads,
+                    num_workers=1,
+                    download_root=str(WHISPER_MODEL_DIR),
+                )
+            except TypeError:
+                # Старые версии faster-whisper без download_root/local_files_only.
+                return WhisperModel(
+                    model_name,
+                    device=device,
+                    compute_type=compute_type,
+                    cpu_threads=threads,
+                    num_workers=1,
+                )
 
     def transcribe(self, audio: np.ndarray) -> str:
         model = self._load_model()
@@ -2298,6 +2717,106 @@ class WhisperEngine:
         return text
 
 
+class AsrEngine:
+    """
+    Фасад распознавания речи: быстрый sherpa-onnx, иначе Whisper.
+
+    sherpa-onnx (GigaAM/Parakeet) на CPU распознаёт в 4–5 раз быстрее Whisper
+    при сопоставимом качестве. Модель не входит в поставку, поэтому при её
+    отсутствии или сбое фасад молча возвращается к Whisper и пишет причину
+    в журнал — распознавание не должно отказывать из-за опционального движка.
+    """
+
+    def __init__(self) -> None:
+        self._whisper = WhisperEngine()
+        self._sherpa: Any = None
+        self._sherpa_disabled = False
+        # Модель могли скачать уже во время работы («СКАЧАТЬ ASR»), поэтому
+        # наличие проверяем повторно, но не чаще раза в полминуты.
+        self._sherpa_checked_at = 0.0
+        self._sherpa_retry_seconds = 30.0
+        self._sherpa_announced = False
+        self._try_enable_sherpa(force=True)
+        if ASR_MODE == "whisper":
+            LOG.info("Распознавание: принудительно Whisper (BT7274_ASR=whisper)")
+
+    def _try_enable_sherpa(self, force: bool = False) -> None:
+        """Подключает sherpa, если модель появилась позже старта приложения."""
+        if self._sherpa is not None or ASR_MODE == "whisper":
+            return
+        now = time.monotonic()
+        if not force and now - self._sherpa_checked_at < self._sherpa_retry_seconds:
+            return
+        self._sherpa_checked_at = now
+        if asr_sherpa is None:
+            if not self._sherpa_announced:
+                LOG.info("Распознавание: sherpa-onnx не установлен, используется Whisper")
+                self._sherpa_announced = True
+            return
+        if not asr_sherpa.model_present():
+            if not self._sherpa_announced:
+                if ASR_MODE == "sherpa":
+                    LOG.warning(
+                        "Распознавание: запрошен sherpa, но модель в models\\asr "
+                        "не найдена — используется Whisper"
+                    )
+                else:
+                    LOG.info(
+                        "Распознавание: модель sherpa не найдена, используется Whisper"
+                    )
+                self._sherpa_announced = True
+            return
+        try:
+            self._sherpa = asr_sherpa.SherpaAsrEngine()
+        except Exception:  # noqa: BLE001
+            LOG.exception("Распознавание: не удалось подготовить sherpa, откат на Whisper")
+            self._sherpa_checked_at = now + self._sherpa_retry_seconds
+            return
+        self._sherpa_disabled = False
+        self._sherpa_announced = True
+        LOG.info("Распознавание: выбран sherpa (%s)", self._sherpa.model_name)
+
+    @property
+    def engine_name(self) -> str:
+        if self._sherpa is not None:
+            return f"sherpa ({self._sherpa.model_name})"
+        return "whisper"
+
+    @property
+    def ready(self) -> bool:
+        return (self._sherpa is not None and self._sherpa.ready) or self._whisper.ready
+
+    def model_present(self) -> bool:
+        self._try_enable_sherpa()
+        return self._sherpa is not None or self._whisper.model_present()
+
+    def preload(self) -> bool:
+        self._try_enable_sherpa()
+        if self._sherpa is not None and self._sherpa.preload():
+            return True
+        return self._whisper.preload()
+
+    def transcribe(self, audio: np.ndarray) -> str:
+        if self._sherpa is None:
+            self._try_enable_sherpa()
+        if self._sherpa is not None and not self._sherpa_disabled:
+            try:
+                text = self._sherpa.transcribe(audio)
+            except Exception as error:  # noqa: BLE001
+                self._sherpa_disabled = True
+                LOG.warning(
+                    "Распознавание: сбой sherpa (%s), дальше используется Whisper",
+                    error,
+                )
+            else:
+                if text.strip():
+                    return text
+                LOG.info(
+                    "Распознавание: sherpa вернул пустой текст, пробую Whisper"
+                )
+        return self._whisper.transcribe(audio)
+
+
 class OllamaBrain:
     def __init__(self) -> None:
         self._session = requests.Session()
@@ -2339,16 +2858,38 @@ class OllamaBrain:
         )
         self._history = self._history[-max_messages:]
 
+    def _history_within_budget(self, char_budget: int) -> list[dict[str, str]]:
+        """Последние реплики, которые влезают в бюджет символов контекста."""
+        if not OLLAMA_CONVERSATION_TURNS:
+            return []
+        with self._history_lock:
+            history = list(self._history[-(OLLAMA_CONVERSATION_TURNS * 2) :])
+        limit = max(0, int(char_budget))
+        selected: list[dict[str, str]] = []
+        used = 0
+        for message in reversed(history):
+            size = len(str(message.get("content", "")))
+            if used + size > limit:
+                break
+            selected.append(message)
+            used += size
+        selected.reverse()
+        if len(selected) < len(history):
+            LOG.info(
+                "Контекст: в историю вошло %s из %s реплик (%s символов)",
+                len(selected),
+                len(history),
+                used,
+            )
+        return selected
+
     def ask(self, command: str) -> str:
         clean_command = " ".join(str(command or "").split()).strip()
         if not clean_command:
             raise BrainError("Пустой запрос к дата-ядру.")
-        with self._history_lock:
-            history = (
-                list(self._history[-OLLAMA_CONVERSATION_TURNS * 2 :])
-                if OLLAMA_CONVERSATION_TURNS
-                else []
-            )
+        history = self._history_within_budget(
+            OLLAMA_HISTORY_CHAR_BUDGET - len(SYSTEM_PROMPT) - len(clean_command)
+        )
         payload = {
             "model": OLLAMA_MODEL,
             "stream": False,
@@ -2362,8 +2903,8 @@ class OllamaBrain:
             "options": {
                 "temperature": 0.55,
                 "top_p": 0.90,
-                "num_predict": 220,
-                "num_ctx": 4096,
+                "num_predict": OLLAMA_NUM_PREDICT,
+                "num_ctx": OLLAMA_NUM_CTX,
                 "repeat_penalty": 1.08,
             },
         }
@@ -2400,7 +2941,7 @@ class OllamaBrain:
                     return self._session.post(
                         OLLAMA_URL,
                         json=payload,
-                        timeout=(5, 180),
+                        timeout=(5, OLLAMA_REQUEST_TIMEOUT),
                     )
             except requests.Timeout as error:
                 raise BrainError(
@@ -2435,7 +2976,7 @@ class OllamaBrain:
             "options": {
                 "temperature": 0.0,
                 "num_predict": 1,
-                "num_ctx": 4096,
+                "num_ctx": OLLAMA_NUM_CTX,
             },
         }
         if not self._ensure_server():
@@ -2731,6 +3272,13 @@ class LocalVoiceClient:
         self._health_fail_until = 0.0
         self._unavailable_until = 0.0
         self._health_data: dict[str, Any] | None = None
+        self._consecutive_failures = 0
+        self._last_error = ""
+
+    @property
+    def last_error(self) -> str:
+        """Последняя причина отказа сайдкара — для диагностики и сообщений пилоту."""
+        return self._last_error
 
     def status(self) -> dict[str, Any] | None:
         """Быстрое состояние сайдкара без автозапуска."""
@@ -2759,16 +3307,41 @@ class LocalVoiceClient:
                     self._last_probe = time.monotonic()
                     self._health_fail_until = 0.0
                     return data
-        except Exception:
-            pass
+        except (requests.RequestException, ValueError, OSError):
+            LOG.debug("Сайдкар голоса не ответил на /health", exc_info=True)
         self._health_data = None
         self._last_probe = time.monotonic()
         return None
 
-    def _mark_failure(self, cooldown: float = 45.0) -> None:
+    # Тормоз после сбоя растёт с числом подряд идущих ошибок, но не блокирует
+    # голос навсегда: одиночная неудачная фраза не должна выключать озвучку.
+    FAILURE_BASE_COOLDOWN = 4.0
+    FAILURE_MAX_COOLDOWN = 90.0
+
+    def _note_failure(self, reason: str, base_cooldown: float | None = None) -> None:
+        """Запоминает причину сбоя и ставит короткую паузу перед следующим запросом."""
+        self._consecutive_failures += 1
+        self._last_error = reason
         self._health_data = None
         self._last_probe = time.monotonic()
+        base = self.FAILURE_BASE_COOLDOWN if base_cooldown is None else base_cooldown
+        cooldown = min(
+            self.FAILURE_MAX_COOLDOWN,
+            base * min(5, self._consecutive_failures),
+        )
         self._unavailable_until = time.monotonic() + cooldown
+        LOG.debug(
+            "Сайдкар голоса: сбой #%s (%s), пауза %.0f с",
+            self._consecutive_failures,
+            reason,
+            cooldown,
+        )
+
+    def _reset_failures(self) -> None:
+        """Сбрасывает счётчик сбоев после успешного синтеза."""
+        self._consecutive_failures = 0
+        self._last_error = ""
+        self._unavailable_until = 0.0
 
     def warmup_async(self) -> None:
         if not LOCAL_TTS_ENABLED:
@@ -2807,7 +3380,10 @@ class LocalVoiceClient:
                     response.status_code,
                     response.text[:300],
                 )
-                self._mark_failure(90.0)
+                self._note_failure(
+                    f"сайдкар не принял прогрев: HTTP {response.status_code}",
+                    base_cooldown=15.0,
+                )
                 return False
             data = response.json()
             if isinstance(data, dict):
@@ -2815,9 +3391,9 @@ class LocalVoiceClient:
                 self._last_probe = time.monotonic()
             LOG.info("Локальный голос прогрет: %s", LOCAL_TTS_URL)
             return True
-        except Exception as error:
+        except (requests.RequestException, OSError) as error:
             LOG.warning("Локальный голос: прогрев не удался: %s", error)
-            self._mark_failure(90.0)
+            self._note_failure(f"прогрев не удался: {error}", base_cooldown=15.0)
             return False
 
     def _ensure_server(self) -> bool:
@@ -2898,9 +3474,16 @@ class LocalVoiceClient:
         explicit_server = os.environ.get("BT7274_LOCAL_TTS_SERVER", "").strip()
         if explicit_server:
             add_root(Path(explicit_server).parent)
-        add_root(BASE_DIR / "BT-VoiceLab")
-        add_root(BASE_DIR.parent / "BT-VoiceLab")
-        add_root(BASE_DIR / "BT7274_Voice")
+        if getattr(sys, "frozen", False):
+            # В релизе сначала используем голос, который лежит рядом с exe.
+            # BT-VoiceLab — только запасной вариант для dev-машины.
+            add_root(BASE_DIR / "BT7274_Voice")
+            add_root(BASE_DIR / "BT-VoiceLab")
+            add_root(BASE_DIR.parent / "BT-VoiceLab")
+        else:
+            add_root(BASE_DIR / "BT-VoiceLab")
+            add_root(BASE_DIR.parent / "BT-VoiceLab")
+            add_root(BASE_DIR / "BT7274_Voice")
 
         explicit_python = os.environ.get("BT7274_LOCAL_TTS_PYTHON", "").strip()
         for root in roots:
@@ -2932,9 +3515,26 @@ class LocalVoiceClient:
         return None
 
     def synthesize(self, text: str) -> tuple[np.ndarray, int] | None:
-        """Синтезирует фразу локальным голосом или возвращает None."""
+        """
+        Синтезирует фразу локальным голосом или возвращает None.
+
+        Если сайдкар отверг текст как нечитаемый (HTTP 422) или вернул пустое
+        аудио, делается одна повторная попытка с упрощённым текстом. Любой сбой
+        запоминается в last_error: агент обязан сказать пилоту, почему молчит.
+        """
         if not LOCAL_TTS_ENABLED:
+            self._last_error = "локальный голос отключён (BT7274_LOCAL_TTS=0)"
             return None
+        result = self._request_speech(text)
+        if result is None:
+            simplified = simplify_speech_text(text)
+            if simplified and simplified != text:
+                LOG.info("Локальный голос: повтор с упрощённым текстом: %s", simplified)
+                result = self._request_speech(simplified)
+        return result
+
+    def _request_speech(self, text: str) -> tuple[np.ndarray, int] | None:
+        """Один запрос /tts с разбором причин отказа и записью в кэш."""
         try:
             max_new_tokens = max(160, min(900, int(len(text) * 6 + 96)))
             with self._http_lock:
@@ -2947,9 +3547,13 @@ class LocalVoiceClient:
                     },
                     timeout=(LOCAL_TTS_CONNECT_TIMEOUT, LOCAL_TTS_READ_TIMEOUT),
                 )
-        except Exception as error:
+        except (requests.RequestException, OSError) as error:
             LOG.warning("Локальный голос недоступен: %s", error)
-            self._mark_failure(45.0)
+            self._note_failure(f"нет связи с сайдкаром: {error}")
+            return None
+        if response.status_code == 422:
+            LOG.warning("Локальный голос: текст не произносится: %s", text[:120])
+            self._note_failure("сайдкар не смог произнести текст", base_cooldown=1.0)
             return None
         if response.status_code != 200:
             LOG.warning(
@@ -2957,12 +3561,12 @@ class LocalVoiceClient:
                 response.status_code,
                 response.text[:300],
             )
-            self._mark_failure(45.0)
+            self._note_failure(f"сайдкар вернул HTTP {response.status_code}")
             return None
         data = response.content
         if len(data) < 2048:
             LOG.warning("Локальный голос вернул пустой аудиопоток")
-            self._mark_failure(45.0)
+            self._note_failure("сайдкар вернул пустое аудио")
             return None
         try:
             loaded, sample_rate = sf.read(
@@ -2976,9 +3580,9 @@ class LocalVoiceClient:
             audio = audio.reshape(-1)
             if audio.size == 0 or int(sample_rate) < 8000:
                 raise ValueError("пустой WAV")
-        except Exception:
+        except (OSError, RuntimeError, ValueError):
             LOG.exception("Не удалось декодировать WAV локального голоса")
-            self._mark_failure(45.0)
+            self._note_failure("сайдкар вернул повреждённый WAV")
             return None
         cache_path = local_tts_cache_path(text)
         try:
@@ -2995,7 +3599,7 @@ class LocalVoiceClient:
                 if isinstance(parsed, dict):
                     meta = parsed
             except ValueError:
-                pass
+                LOG.debug("Сайдкар вернул некорректный X-BT-Voice-Meta")
         LOG.info(
             "Локальный голос synth: %.2f с, RTF %s, кэш %s",
             len(audio) / int(sample_rate),
@@ -3003,6 +3607,7 @@ class LocalVoiceClient:
             meta.get("cached", False),
         )
         self._last_probe = time.monotonic()
+        self._reset_failures()
         return audio, int(sample_rate)
 
     def shutdown(self) -> None:
@@ -3015,8 +3620,8 @@ class LocalVoiceClient:
                     f"{LOCAL_TTS_URL}/unload",
                     timeout=(1.0, 10.0),
                 )
-        except Exception:
-            pass
+        except (requests.RequestException, OSError):
+            LOG.debug("Сайдкар голоса не принял /unload", exc_info=True)
         process = self._process
         self._process = None
         if process is None or process.poll() is not None:
@@ -3024,14 +3629,17 @@ class LocalVoiceClient:
         try:
             process.terminate()
             process.wait(timeout=5)
-        except Exception:
+        except (OSError, subprocess.SubprocessError):
             try:
                 process.kill()
-            except Exception:
-                pass
+            except OSError:
+                LOG.debug("Не удалось завершить сайдкар голоса", exc_info=True)
 
 
 class VoiceEngine:
+    # Каждые N ответов подчищаем кэш, чтобы папка не росла бесконечно.
+    CACHE_PRUNE_EVERY = 15
+
     def __init__(self) -> None:
         TTS_CACHE_DIR.mkdir(parents=True, exist_ok=True)
         self._proxy = os.environ.get(TTS_PROXY_ENV) or None
@@ -3040,6 +3648,7 @@ class VoiceEngine:
         self._local = LocalVoiceClient()
         self._stop_requested = threading.Event()
         self._last_activity = 0.0
+        self._speak_count = 0
         self.level_callback: Callable[[float, str], None] | None = None
 
     def speak(self, text: str) -> None:
@@ -3063,34 +3672,98 @@ class VoiceEngine:
         self._unavailable_until = 0.0
         if not self._stop_requested.is_set():
             LOG.info("Голосовой канал завершён: %s", clean_text)
+        self._speak_count += 1
+        if self._speak_count % self.CACHE_PRUNE_EVERY == 0:
+            self.prune_cache()
+
+    def prune_cache(self) -> None:
+        """Удаляет самые старые файлы кэша озвучки, удерживая папку в лимитах."""
+        try:
+            cache_maintenance.prune_cache(TTS_CACHE_DIR)
+        except (OSError, TypeError, ValueError):
+            LOG.debug("Не удалось почистить кэш озвучки", exc_info=True)
 
     def _speak_locked(self, clean_text: str, speech_text: str, chunks: list[str]) -> None:
         # Сначала пробуем локальный голос (голос как в сэмпле).
+        local_error = ""
         if LOCAL_TTS_ENABLED:
             first_local = self._prepare_local_audio(chunks[0])
             if first_local is None:
                 # Одна попытка поднять/прогреть сайдкар, если он установлен.
-                if self._local._find_launcher() is not None:
+                launcher = self._local._find_launcher()
+                if launcher is not None:
                     self._local.warmup()
                     first_local = self._prepare_local_audio(chunks[0])
+                else:
+                    local_error = "рядом с программой нет папки BT7274_Voice"
             if first_local is not None:
                 self._play_local_chunks(chunks, first_local)
                 return
-            # Локальный голос включён, но недоступен — не смешиваем с Edge.
-            if self._local.status() is not None or self._local._find_launcher() is not None:
-                raise VoiceError(
-                    "Локальный голос БТ недоступен. Проверьте BT-VoiceLab/сайдкар, "
-                    "ответ выведен текстом."
-                )
+            if not local_error:
+                local_error = self._local.last_error or "сайдкар не ответил"
 
-        # Fallback: Edge TTS (когда локальный сайдкар не установлен).
+        if LOCAL_TTS_ONLY:
+            raise VoiceError(
+                f"Локальный голос недоступен ({local_error}). "
+                "Включён строгий локальный режим, облачный голос не используется. "
+                "Ответ выведен текстом."
+            )
+
+        if not CLOUD_TTS_ENABLED:
+            raise VoiceError(
+                f"Голосовой канал недоступен ({local_error}). "
+                "Облачный голос отключён (BT7274_CLOUD_TTS=0). Ответ выведен текстом."
+            )
+
+        # Fallback: Edge TTS. Раньше при живом, но сломанном сайдкаре сюда
+        # не доходили и БТ молчал — теперь облачный голос всегда вторая линия.
         edge_audio = self._prepare_edge_audio(speech_text, chunks)
         if edge_audio is None:
-            raise VoiceError("Голосовой канал недоступен, ответ выведен текстом.")
+            raise VoiceError(
+                f"Голосовой канал недоступен: {local_error}; "
+                "облачный голос тоже не ответил (нужен интернет). "
+                "Ответ выведен текстом."
+            )
         for index, (audio, sample_rate) in enumerate(edge_audio):
             if self._stop_requested.is_set():
                 break
             self._play(audio, sample_rate, stop_before=(index == 0))
+
+    def describe_status(self) -> list[str]:
+        """Строки состояния голосового канала для команды диагностики."""
+        lines: list[str] = []
+        if not LOCAL_TTS_ENABLED:
+            lines.append("Локальный голос: отключён переменной BT7274_LOCAL_TTS=0.")
+        else:
+            health = self._local.status()
+            if health:
+                lines.append(
+                    "Локальный голос: сайдкар готов, движок "
+                    f"{health.get('engine', '?')}, модель {health.get('model', '?')}"
+                    f"{', загружена' if health.get('loaded') else ', ещё не загружена'}."
+                )
+            else:
+                reason = self._local.last_error or "сайдкар не запущен"
+                lines.append(f"Локальный голос: недоступен ({reason}).")
+            launcher = self._local._find_launcher()
+            if launcher is None:
+                lines.append("Сайдкар голоса: папка BT7274_Voice не найдена рядом с программой.")
+        if LOCAL_TTS_ONLY:
+            lines.append("Режим: только локальный голос, облачный fallback выключен.")
+        elif CLOUD_TTS_ENABLED:
+            lines.append(
+                "Резерв: Edge TTS включён (нужен интернет), "
+                f"кулдаун после сбоя {'активен' if time.monotonic() < self._unavailable_until else 'не активен'}."
+            )
+        else:
+            lines.append("Резерв: Edge TTS отключён (BT7274_CLOUD_TTS=0).")
+        cached = 0
+        try:
+            cached = sum(1 for _ in TTS_CACHE_DIR.glob("*.wav"))
+        except OSError:
+            LOG.debug("Не удалось посчитать файлы кэша озвучки", exc_info=True)
+        lines.append(f"Кэш фраз: {cached} файлов.")
+        return lines
 
     def _play_local_chunks(
         self,
@@ -3464,7 +4137,7 @@ class BTSignals(QObject):
     quit_requested = Signal()
     status = Signal(str)
     subtitle = Signal(str)
-    session_finished = Signal()
+    session_finished = Signal(int)
     action_done = Signal(str, str)
     timer_requested = Signal(int, str, str)
     voice_level = Signal(float, str)
@@ -4144,6 +4817,10 @@ class GlitchOverlay(QWidget):
         self.setWindowOpacity(1.0)
         self._place_window()
 
+    def set_talk_hint(self, hotkey_label: str) -> None:
+        """Показывает в оверлее актуальную клавишу рации."""
+        self._hint.setText(f"{hotkey_label} — УДЕРЖИВАТЬ")
+
     def _set_state(self, text: str, color: QColor) -> None:
         self._state_label.setText(f"● {text}")
         self._state_label.setStyleSheet(
@@ -4527,13 +5204,13 @@ class UserToolManager:
                     return f"Инструмент «{name}»: текст не задан."
                 pyperclip.copy(text)
                 keyboard.send("ctrl+v")
-                return tool.get("response") or f"Текст вставлен, пилот."
+                return tool.get("response") or "Текст вставлен, пилот."
             if action_type == "copy_text":
                 text = str(action.get("text") or "")
                 if not text:
                     return f"Инструмент «{name}»: текст не задан."
                 pyperclip.copy(text)
-                return tool.get("response") or f"Скопировано, пилот."
+                return tool.get("response") or "Скопировано, пилот."
         except Exception as error:
             LOG.exception("Ошибка пользовательского инструмента %s", name)
             return f"Ошибка инструмента «{name}»: {error}"
@@ -4802,7 +5479,7 @@ class BT7274Controller(QObject):
         self._overlay = GlitchOverlay()
         self._overlay.prewarm()
         self._recorder = AudioRecorder()
-        self._whisper = WhisperEngine()
+        self._asr = AsrEngine()
         self._brain = OllamaBrain()
         self._voice = VoiceEngine()
         self._actions = ActionExecutor(self._signals)
@@ -4816,6 +5493,13 @@ class BT7274Controller(QObject):
         self._record_timeout = QTimer(self)
         self._record_timeout.setSingleShot(True)
         self._record_timeout.timeout.connect(self._on_record_timeout)
+        self._vad_timer = QTimer(self)
+        self._vad_timer.setInterval(100)
+        self._vad_timer.timeout.connect(self._poll_voice_activity)
+        self._session_token = 0
+        self._active_token = 0
+        self._vad_limit = VAD_DEFAULT_SILENCE
+        self._wake: Any = None
         self._overlay_hide_timer = QTimer(self)
         self._overlay_hide_timer.setSingleShot(True)
         self._overlay_hide_timer.timeout.connect(self._hide_overlay_if_idle)
@@ -4823,9 +5507,15 @@ class BT7274Controller(QObject):
         self._shutdown_timer.setInterval(500)
         self._shutdown_timer.timeout.connect(self._poll_shutdown_request)
         self._hotkey_removers: list[Callable[[], None]] = []
+        self._talk_key_removers: list[Callable[[], None]] = []
+        self._hotkey_name = preferences.normalize_hotkey(
+            preferences.load_settings(BASE_DIR).get("hotkey")
+        )
+        self._settings_mtime = 0.0
         self._tray: QSystemTrayIcon | None = None
         self._tray_menu: QMenu | None = None
         self._listen_action: QAction | None = None
+        self._last_toggle_at = 0.0
         self._warmup_thread: threading.Thread | None = None
         self._signals.f1_pressed.connect(self._on_f1_pressed)
         self._signals.f1_released.connect(self._on_f1_released)
@@ -4844,12 +5534,23 @@ class BT7274Controller(QObject):
 
     def start(self) -> None:
         LOG.info("БТ-7274 запущен. Состояние: %s", self._state.value)
-        try:
-            SHUTDOWN_REQUEST_PATH.unlink(missing_ok=True)
-        except OSError:
-            LOG.warning("Не удалось удалить старый флаг завершения")
+        for stale_flag in (SHUTDOWN_REQUEST_PATH,):
+            try:
+                stale_flag.unlink(missing_ok=True)
+            except OSError:
+                LOG.warning("Не удалось удалить старый флаг управления: %s", stale_flag)
         self._shutdown_timer.start()
         append_chat_history("СИСТЕМА", "Нейролинк БТ-7274 активирован.")
+        self._refresh_hotkey_texts()
+        self._apply_wake_settings(force=True)
+        LOG.info(
+            "Самопроверка: локальный голос=%s, распознавание=%s, голос=%s, офлайн=%s, рация=%s",
+            "найден" if LOCAL_TTS_ENABLED and LocalVoiceClient._find_launcher() else "нет",
+            self._asr.engine_name,
+            "включён" if self._wake is not None else "выключен",
+            "да" if OFFLINE_MODE else "нет",
+            preferences.hotkey_label(self._hotkey_name),
+        )
         if self._tray is not None:
             self._tray.show()
         if not HELMET_PATH.exists():
@@ -4863,12 +5564,51 @@ class BT7274Controller(QObject):
                 )
         else:
             if self._tray is not None:
+                hotkey = preferences.hotkey_label(self._hotkey_name)
                 self._tray.showMessage(
                     "БТ-7274",
-                    "Канал F1 активен. Аварийный выход: Ctrl+Shift+Q.",
+                    f"Канал {hotkey} активен. ЛКМ по иконке в трее — слушать. "
+                    "Аварийный выход: Ctrl+Shift+Q.",
                     QSystemTrayIcon.MessageIcon.Information,
                     3500,
                 )
+        if not self._asr.model_present():
+            if OFFLINE_MODE:
+                if self._tray is not None:
+                    self._tray.showMessage(
+                        "БТ-7274: офлайн-режим",
+                        "Модель распознавания не найдена, а загрузка из сети "
+                        f"запрещена. Положите её в {WHISPER_MODEL_DIR}.",
+                        QSystemTrayIcon.MessageIcon.Warning,
+                        12000,
+                    )
+            else:
+                approximate_mb = WHISPER_MODEL_APPROX_MB.get(
+                    WHISPER_CPU_MODEL, "сотни"
+                )
+                if self._tray is not None:
+                    self._tray.showMessage(
+                        "БТ-7274: модель распознавания",
+                        "При первом запуске Whisper загрузит модель "
+                        f"(~{approximate_mb} МБ) из интернета. Для офлайн-работы "
+                        f"положите её в {WHISPER_MODEL_DIR} или модель GigaAM "
+                        "в models\\asr (быстрее, см. README).",
+                        QSystemTrayIcon.MessageIcon.Information,
+                        9000,
+                    )
+        if getattr(sys, "frozen", False):
+            bundled_voice = BASE_DIR / "BT7274_Voice" / "BT7274_Voice.exe"
+            if not bundled_voice.exists():
+                LOG.warning("Рядом с exe нет папки BT7274_Voice: %s", bundled_voice)
+                if self._tray is not None:
+                    self._tray.showMessage(
+                        "БТ-7274: не найден локальный голос",
+                        "Распакуйте архив релиза целиком, чтобы рядом с "
+                        "BT-7274_Command.exe была папка BT7274_Voice. "
+                        "Иначе голос уйдёт в облачный Edge TTS.",
+                        QSystemTrayIcon.MessageIcon.Warning,
+                        12000,
+                    )
         self._start_warmup()
 
     def _start_warmup(self) -> None:
@@ -4887,12 +5627,24 @@ class BT7274Controller(QObject):
         if self._closing:
             return
         LOG.info("Фоновый прогрев нейроядер запущен")
+        # Голос поднимаем параллельно: первый ответ не должен ждать Ollama/Whisper.
+        voice_thread = threading.Thread(
+            target=self._warmup_voice,
+            name="bt-voice-warmup",
+            daemon=True,
+        )
+        voice_thread.start()
         self._brain.warmup()
         if self._closing:
             return
-        self._whisper.preload()
+        self._asr.preload()
+        if not self._closing:
+            LOG.info("Фоновый прогрев Ollama и Whisper завершён")
+
+    def _warmup_voice(self) -> None:
         if self._closing:
             return
+        self._voice.prune_cache()
         local_voice_ready = False
         try:
             local_voice_ready = self._voice.warmup_local()
@@ -4908,9 +5660,12 @@ class BT7274Controller(QObject):
             except Exception:
                 LOG.exception("Не удалось прогреть локальный кэш фраз")
         else:
-            self._voice.prewarm(self._prewarm_phrases())
+            try:
+                self._voice.prewarm(self._prewarm_phrases())
+            except Exception:
+                LOG.exception("Не удалось прогреть резервный голос")
         if not self._closing:
-            LOG.info("Фоновый прогрев нейроядер завершён")
+            LOG.info("Фоновый прогрев голоса завершён")
 
     @staticmethod
     def _prewarm_phrases() -> list[str]:
@@ -4979,34 +5734,230 @@ class BT7274Controller(QObject):
 
     def _install_hotkeys(self) -> None:
         try:
-            press_remover = keyboard.on_press_key(
-                "f1",
-                lambda event: self._emit_f1_press(),
-                suppress=False,
+            self._bind_talk_key(self._hotkey_name)
+            self._hotkey_removers.append(
+                keyboard.add_hotkey(
+                    "ctrl+alt+space",
+                    self._toggle_listen_guarded,
+                    suppress=False,
+                )
             )
-            release_remover = keyboard.on_release_key(
-                "f1",
-                lambda event: self._emit_f1_release(),
-                suppress=False,
+            self._hotkey_removers.append(
+                keyboard.add_hotkey(
+                    "ctrl+shift+q",
+                    lambda: self._signals.quit_requested.emit(),
+                    suppress=False,
+                )
             )
-            quit_remover = keyboard.add_hotkey(
-                "ctrl+shift+q",
-                lambda: self._signals.quit_requested.emit(),
-                suppress=False,
+            self._refresh_hotkey_texts()
+            hotkey_label = preferences.hotkey_label(self._hotkey_name)
+            LOG.info(
+                "Глобальные клавиши установлены: %s, Ctrl+Alt+Space, Ctrl+Shift+Q",
+                hotkey_label,
             )
-            self._hotkey_removers.extend(
-                (press_remover, release_remover, quit_remover)
-            )
-            LOG.info("Глобальные клавиши установлены: F1, Ctrl+Shift+Q")
         except Exception:
             LOG.exception("Не удалось установить глобальные клавиши")
             if self._tray is not None:
                 self._tray.showMessage(
                     "БТ-7274",
-                    "Глобальная клавиша F1 недоступна. Запустите main.py от администратора.",
+                    "Глобальные клавиши недоступны. Слушайте через ЛКМ по иконке "
+                    "в трее или кнопку СЛУШАТЬ в командном центре.",
                     QSystemTrayIcon.MessageIcon.Critical,
                     8000,
                 )
+
+    def _bind_talk_key(self, hotkey_name: str) -> None:
+        """Переназначает клавишу рации, снимая прежние обработчики."""
+        for remover in self._talk_key_removers:
+            try:
+                remover()
+            except Exception:
+                LOG.debug("Не удалось снять старую клавишу рации", exc_info=True)
+        self._talk_key_removers.clear()
+        self._hotkey_name = preferences.normalize_hotkey(hotkey_name)
+        self._talk_key_removers.append(
+            keyboard.on_press_key(
+                self._hotkey_name,
+                lambda event: self._emit_f1_press(),
+                suppress=False,
+            )
+        )
+        self._talk_key_removers.append(
+            keyboard.on_release_key(
+                self._hotkey_name,
+                lambda event: self._emit_f1_release(),
+                suppress=False,
+            )
+        )
+        LOG.info(
+            "Клавиша рации: %s", preferences.hotkey_label(self._hotkey_name)
+        )
+
+    def _refresh_hotkey_texts(self) -> None:
+        """Обновляет подписи клавиши в оверлее, трее и меню."""
+        label = preferences.hotkey_label(self._hotkey_name)
+        self._overlay.set_talk_hint(label)
+        if self._listen_action is not None:
+            self._listen_action.setText(f"Слушать ({label})")
+        if self._tray is not None:
+            self._tray.setToolTip(
+                f"БТ-7274 | ЛКМ — слушать | {label} — канал пилота | "
+                "Ctrl+Alt+Space — слушать | Ctrl+Shift+Q — выход"
+            )
+
+    def _reload_hotkey_from_settings(self) -> bool:
+        """Перечитывает settings.json и применяет новые настройки без перезапуска."""
+        if self._closing:
+            return False
+        try:
+            mtime = (DATA_DIR / "settings.json").stat().st_mtime
+        except OSError:
+            return False
+        if mtime == self._settings_mtime:
+            return False
+        first_run = self._settings_mtime == 0.0
+        self._settings_mtime = mtime
+        if first_run:
+            return False
+        self._apply_wake_settings()
+        settings = preferences.load_settings(BASE_DIR)
+        hotkey = preferences.normalize_hotkey(settings.get("hotkey"))
+        if hotkey == self._hotkey_name:
+            return False
+        try:
+            self._bind_talk_key(hotkey)
+        except Exception:
+            LOG.exception("Не удалось применить новую клавишу рации")
+            return False
+        self._refresh_hotkey_texts()
+        label = preferences.hotkey_label(hotkey)
+        LOG.info("Клавиша рации изменена на %s", label)
+        if self._tray is not None:
+            self._tray.showMessage(
+                "БТ-7274: клавиша рации",
+                f"Новая клавиша канала пилота: {label}.",
+                QSystemTrayIcon.MessageIcon.Information,
+                5000,
+            )
+        return True
+
+    def _apply_wake_settings(self, force: bool = False) -> None:
+        """Включает/выключает фоновый слушатель позывного по настройке."""
+        if wake_word is None:
+            return
+        try:
+            enabled = preferences.wake_enabled(
+                preferences.load_settings(BASE_DIR).get("wake_word")
+            )
+        except Exception:
+            LOG.exception("Не удалось прочитать настройку активации голосом")
+            return
+        if not enabled:
+            if self._wake is not None:
+                self._wake.stop()
+                self._wake = None
+                LOG.info("Активация голосом выключена")
+            return
+        if self._wake is not None and not force:
+            return
+        if self._wake is not None:
+            self._wake.stop()
+            self._wake = None
+        listener = wake_word.WakeWordListener(
+            on_wake=self._on_wake_word,
+            recognizer=self._asr.transcribe,
+        )
+        if not listener.start():
+            LOG.warning("Активация голосом: не удалось открыть микрофон")
+            if self._tray is not None:
+                self._tray.showMessage(
+                    "БТ-7274: активация голосом",
+                    "Не удалось открыть микрофон. Проверьте устройство в настройках "
+                    "или закройте приложение, которое занимает микрофон.",
+                    QSystemTrayIcon.MessageIcon.Warning,
+                    9000,
+                )
+            return
+        self._wake = listener
+        if self._state != AgentState.IDLE:
+            listener.pause()
+        if self._tray is not None:
+            self._tray.showMessage(
+                "БТ-7274: активация голосом",
+                "Скажите «БТ» и приказ — работает локально, слушатель в фоне.",
+                QSystemTrayIcon.MessageIcon.Information,
+                6000,
+            )
+
+    def _pause_wake(self) -> None:
+        if self._wake is not None:
+            self._wake.pause()
+
+    def _resume_wake(self) -> None:
+        if self._wake is not None and self._state == AgentState.IDLE:
+            self._wake.resume()
+
+    def _on_wake_word(self, remainder: str, audio: np.ndarray | None) -> None:
+        """Позывной найден: сигнал и либо готовая фраза, либо открытый канал."""
+        if self._closing or self._state != AgentState.IDLE:
+            return
+        LOG.info("Активация голосом: остаток=%r", remainder)
+        self._play_wake_cue()
+        if remainder and audio is not None and np.asarray(audio).size > 0:
+            self._start_session_with_audio(audio)
+            return
+        self._on_f1_pressed()
+
+    def _start_session_with_audio(self, audio: np.ndarray) -> None:
+        """Запускает обработку готового аудио (фраза с позывным в той же записи)."""
+        if self._closing or self._state != AgentState.IDLE:
+            return
+        self._overlay_hide_timer.stop()
+        self._vad_timer.stop()
+        self._session_token += 1
+        self._active_token = self._session_token
+        self._recording = False
+        self._state = AgentState.THINKING
+        self._overlay.show_listening("ПРИКАЗ ПРИНЯТ. ДЕШИФРУЮ...")
+        self._signals.voice_level.emit(0.0, "idle")
+        self._refresh_tray_listen_action()
+        LOG.info("Состояние: THINKING (активация голосом)")
+        rate = wake_word.SAMPLE_RATE if wake_word else AUDIO_SAMPLE_RATE
+        thread = threading.Thread(
+            target=self._process_command,
+            args=(np.asarray(audio, dtype=np.float32), rate, self._active_token),
+            name="bt-brain",
+            daemon=True,
+        )
+        try:
+            thread.start()
+        except Exception:
+            LOG.exception("Не удалось запустить обработку фразы активации")
+            QTimer.singleShot(2600, self._finish_failed_session)
+
+    def _play_wake_cue(self) -> None:
+        """Короткий мягкий сигнал подтверждения активации."""
+        try:
+            rate = 24000
+            duration = 0.16
+            times = np.linspace(0.0, duration, int(rate * duration), endpoint=False)
+            frequency = 880.0 + 440.0 * (times / duration)
+            tone = 0.16 * np.sin(2.0 * np.pi * frequency * times)
+            edge = 0.012
+            envelope = np.minimum(
+                1.0, np.minimum(times / edge, (duration - times) / edge)
+            )
+            sd.play((tone * envelope).astype(np.float32), rate, blocking=False)
+        except Exception:
+            LOG.debug("Не удалось проиграть сигнал активации", exc_info=True)
+
+    def _toggle_listen_guarded(self) -> None:
+        """Переключает канал по горячей клавише без повторов автоповтора."""
+        now = time.monotonic()
+        if now - self._last_toggle_at < 0.7:
+            return
+        self._last_toggle_at = now
+        self._toggle_listen()
 
     def _emit_f1_press(self) -> None:
         if not self._closing:
@@ -5039,17 +5990,27 @@ class BT7274Controller(QObject):
         self._tray_menu.addSeparator()
         self._tray_menu.addAction(quit_action)
         self._tray = QSystemTrayIcon(icon, self)
-        self._tray.setToolTip("БТ-7274 | F1 — канал пилота | Ctrl+Shift+Q — выход")
+        self._tray.setToolTip(
+            "БТ-7274 | ЛКМ — слушать | F1/F2 — канал пилота | Ctrl+Alt+Space — слушать | "
+            "Ctrl+Shift+Q — выход"
+        )
         self._tray.setContextMenu(self._tray_menu)
+        self._tray.activated.connect(self._on_tray_activated)
         self._tray.show()
+
+    def _on_tray_activated(self, reason: QSystemTrayIcon.ActivationReason) -> None:
+        """Левый клик по иконке открывает/закрывает голосовой канал."""
+        if reason == QSystemTrayIcon.ActivationReason.Trigger:
+            self._toggle_listen_guarded()
 
     def _toggle_listen(self) -> None:
         if self._closing:
             return
-        if self._state == AgentState.IDLE:
-            self._on_f1_pressed()
-        elif self._state == AgentState.LISTENING and self._recording:
+        if self._state == AgentState.LISTENING and self._recording:
             self._on_f1_released()
+            return
+        # IDLE открывает канал, THINKING/SPEAKING — перебивает текущий ответ.
+        self._on_f1_pressed()
 
     def _refresh_tray_listen_action(self) -> None:
         if self._listen_action is None:
@@ -5058,7 +6019,9 @@ class BT7274Controller(QObject):
             self._listen_action.setText("Остановить запись")
             self._listen_action.setEnabled(True)
         elif self._state == AgentState.IDLE:
-            self._listen_action.setText("Слушать (F1)")
+            self._listen_action.setText(
+                f"Слушать ({preferences.hotkey_label(self._hotkey_name)})"
+            )
             self._listen_action.setEnabled(True)
         else:
             self._listen_action.setText("Канал занят...")
@@ -5118,7 +6081,12 @@ class BT7274Controller(QObject):
         return QIcon(canvas)
 
     def _on_f1_pressed(self) -> None:
-        if self._closing or self._state != AgentState.IDLE:
+        if self._closing:
+            return
+        if self._state in (AgentState.SPEAKING, AgentState.THINKING):
+            # Barge-in: пилот перебивает ответ, старый поток отбрасывается.
+            self._cancel_current_session("перебивание клавишей рации")
+        if self._state != AgentState.IDLE:
             return
         self._overlay_hide_timer.stop()
         self._brain.ensure_loaded_async()
@@ -5128,21 +6096,76 @@ class BT7274Controller(QObject):
         self._refresh_tray_listen_action()
         try:
             self._recorder.start()
-            self._recording = True
-            self._record_timeout.start(MAX_RECORD_SECONDS * 1000)
-            self._refresh_tray_listen_action()
         except Exception as error:
             LOG.exception("Микрофон не открылся")
             self._recording = False
             self._record_timeout.stop()
+            self._vad_timer.stop()
             message = str(error) if error else "Микрофон недоступен."
             self._overlay.set_status(message.upper())
             QTimer.singleShot(2800, self._abort_listening)
+            return
+        self._recording = True
+        self._session_token += 1
+        self._active_token = self._session_token
+        try:
+            self._vad_limit = preferences.vad_silence_seconds(
+                preferences.load_settings(BASE_DIR).get("vad_silence")
+            )
+        except Exception:
+            LOG.debug("Не удалось прочитать настройку авто-стопа", exc_info=True)
+            self._vad_limit = VAD_DEFAULT_SILENCE
+        self._record_timeout.start(MAX_RECORD_SECONDS * 1000)
+        if self._vad_limit > 0:
+            self._vad_timer.start()
+        self._pause_wake()
+        self._refresh_tray_listen_action()
+
+    def _poll_voice_activity(self) -> None:
+        """Останавливает запись по тишине после сказанной фразы (VAD-автостоп)."""
+        if self._closing or not self._recording or self._vad_limit <= 0:
+            self._vad_timer.stop()
+            return
+        try:
+            stop_due = self._recorder.activity.should_auto_stop(self._vad_limit)
+            _, silence, speech = self._recorder.activity.snapshot
+        except Exception:
+            LOG.debug("Не удалось оценить речевую активность", exc_info=True)
+            return
+        if stop_due:
+            LOG.info(
+                "VAD: авто-стоп записи (речь %.1f с, тишина %.1f с)",
+                speech,
+                silence,
+            )
+            self._on_f1_released()
+
+    def _cancel_current_session(self, reason: str) -> None:
+        """Обрывает текущую сессию: старый поток ответа станет недействительным."""
+        self._session_token += 1
+        self._active_token = self._session_token
+        self._record_timeout.stop()
+        self._vad_timer.stop()
+        self._pause_wake()
+        if self._recording:
+            self._recording = False
+            try:
+                self._recorder.cancel()
+            except Exception:
+                LOG.debug("Не удалось отменить запись", exc_info=True)
+        try:
+            self._voice.request_stop()
+        except Exception:
+            LOG.debug("Не удалось остановить озвучку", exc_info=True)
+        self._state = AgentState.IDLE
+        self._refresh_tray_listen_action()
+        LOG.info("Сессия прервана: %s", reason)
 
     def _abort_listening(self) -> None:
         if self._closing:
             return
         if self._state == AgentState.LISTENING and not self._recording:
+            self._vad_timer.stop()
             self._state = AgentState.IDLE
             if not self._visual_recording:
                 self._overlay.finish_and_hide()
@@ -5153,6 +6176,8 @@ class BT7274Controller(QObject):
         if self._closing or not self._recording:
             return
         self._record_timeout.stop()
+        self._vad_timer.stop()
+        token = self._active_token
         self._recording = False
         self._state = AgentState.THINKING
         self._signals.voice_level.emit(0.0, "idle")
@@ -5161,7 +6186,7 @@ class BT7274Controller(QObject):
         self._refresh_tray_listen_action()
         try:
             audio, sample_rate = self._recorder.stop()
-        except Exception as error:
+        except Exception:
             LOG.exception("Ошибка остановки записи")
             self._overlay.set_status("СБОЙ АУДИОКАНАЛА.")
             QTimer.singleShot(2600, self._finish_failed_session)
@@ -5172,7 +6197,7 @@ class BT7274Controller(QObject):
             return
         thread = threading.Thread(
             target=self._process_command,
-            args=(audio, sample_rate),
+            args=(audio, sample_rate, token),
             name="bt-brain",
             daemon=True,
         )
@@ -5186,9 +6211,11 @@ class BT7274Controller(QObject):
     def _finish_failed_session(self) -> None:
         if self._closing:
             return
+        self._vad_timer.stop()
         self._overlay_hide_timer.stop()
         self._state = AgentState.IDLE
         self._refresh_tray_listen_action()
+        self._resume_wake()
         if not self._visual_recording:
             self._overlay.finish_and_hide()
         LOG.info("Состояние: IDLE после сбоя")
@@ -5198,14 +6225,25 @@ class BT7274Controller(QObject):
             LOG.warning("Достигнут лимит записи %s секунд", MAX_RECORD_SECONDS)
             self._on_f1_released()
 
-    def _process_command(self, audio: np.ndarray, sample_rate: int) -> None:
+    def _process_command(
+        self,
+        audio: np.ndarray,
+        sample_rate: int,
+        token: int,
+    ) -> None:
         try:
+            if token != self._session_token:
+                LOG.info("Устаревшая сессия отброшена до распознавания")
+                return
             prepared = prepare_audio(audio, sample_rate)
-            if not self._whisper.ready:
+            if not self._asr.ready:
                 self._signals.status.emit("ЗАГРУЖАЮ НЕЙРОЯДРО WHISPER...")
-            recognized = self._whisper.transcribe(prepared)
+            recognized = self._asr.transcribe(prepared)
             command = strip_wake_name(recognized)
             LOG.info("Приказ после очистки позывного: %s", command)
+            if token != self._session_token:
+                LOG.info("Устаревшая сессия отброшена после распознавания")
+                return
             if not command:
                 raise SpeechRecognitionError(
                     "Позывной принят, но приказ не распознан. Повторите, пилот."
@@ -5248,6 +6286,9 @@ class BT7274Controller(QObject):
                 return
             self._signals.status.emit("ЗАПРОС К ДАТА-ЯДРУ...")
             raw_response = self._brain.ask(command)
+            if token != self._session_token:
+                LOG.info("Устаревшая сессия отброшена после ответа дата-ядра")
+                return
             tags, response = parse_model_output(raw_response)
             LOG.info("Сырой ответ Ollama: %s", raw_response)
             LOG.info("Теги: %s | Ответ: %s", tags, response)
@@ -5277,7 +6318,10 @@ class BT7274Controller(QObject):
             LOG.exception("Необработанный сбой конвейера")
             self._show_error("Сбой протокола. Проверьте журнал bt7274.log.")
         finally:
-            self._signals.session_finished.emit()
+            if token == self._session_token:
+                self._signals.session_finished.emit(token)
+            else:
+                LOG.info("Завершение устаревшей сессии проигнорировано")
 
     def _emit_response(self, subtitle: str, speech: str | None = None) -> None:
         """Показывает подробный текст и озвучивает короткую версию."""
@@ -5326,6 +6370,37 @@ class BT7274Controller(QObject):
         if LOCAL_DATE_RE.search(lowered):
             LOG.info("Локально: дата")
             self._emit_response(build_date_response())
+            return True
+
+        if LOCAL_VOICE_DIAG_RE.search(lowered):
+            LOG.info("Локально: диагностика голосового канала")
+            lines = self._voice.describe_status()
+            whisper_state = (
+                "модель загружена" if self._asr.ready else "модель ещё не загружена"
+            )
+            lines.append(
+                f"Распознавание: {self._asr.engine_name}, {whisper_state}."
+            )
+            lines.append(
+                "Активация голосом: "
+                + (
+                    "включена (позывной «БТ»)"
+                    if self._wake is not None
+                    else "выключена"
+                )
+                + "."
+            )
+            local_ready = any("сайдкар готов" in line for line in lines)
+            if local_ready:
+                speech = "Голосовой канал в порядке, пилот. Локальный голос готов."
+            elif CLOUD_TTS_ENABLED and not LOCAL_TTS_ONLY:
+                speech = (
+                    "Локальный голос недоступен, пилот. "
+                    "Озвучка пойдёт через облачный резерв."
+                )
+            else:
+                speech = "Голосовой канал недоступен, пилот. Голос отключён."
+            self._emit_response("\n".join(lines), speech)
             return True
 
         diagnostic_kind = diagnostic_kind_from_command(text)
@@ -5574,10 +6649,44 @@ class BT7274Controller(QObject):
                 break
         return short or text[:limit].rsplit(" ", 1)[0].rstrip(" ,;:") + "."
 
-    def _speak_response(self, response: str) -> None:
+    def _reply_delay_seconds(self) -> float:
+        """Пауза перед озвучкой: «auto» даёт 1.0–2.5 с для естественной реакции."""
+        try:
+            value = preferences.load_settings(BASE_DIR).get("reply_delay")
+        except Exception:
+            LOG.debug("Не удалось прочитать паузу перед ответом", exc_info=True)
+            value = preferences.DEFAULT_SETTINGS["reply_delay"]
+        span = preferences.reply_delay_range(value)
+        if not span:
+            return 0.0
+        low, high = span
+        if high <= low:
+            return max(0.0, float(low))
+        return random.uniform(low, high)
+
+    def _await_reply_pause(self, delay: float) -> bool:
+        """Ждёт паузу перед ответом; False, если пилот перебил или БТ выключается."""
+        if delay <= 0:
+            return True
+        LOG.info("Пауза перед ответом: %.2f с", delay)
+        deadline = time.monotonic() + delay
+        while time.monotonic() < deadline:
+            if self._closing or self._state == AgentState.LISTENING:
+                LOG.info("Пауза перед ответом прервана")
+                return False
+            time.sleep(0.05)
+        return not self._closing and self._state != AgentState.LISTENING
+
+    def _speak_response(self, response: str, delay: bool = True) -> None:
         self._last_response = response
         append_chat_history("БТ", response)
+        if self._state == AgentState.LISTENING:
+            # Пилот уже перебил ответ и говорит — озвучку не начинаем.
+            LOG.info("Озвучка пропущена: открыт канал нового приказа")
+            return
         speech = self._speech_text(response)
+        if delay and not self._await_reply_pause(self._reply_delay_seconds()):
+            return
         try:
             self._voice.speak(speech)
             self._last_voice_ok = True
@@ -5610,6 +6719,10 @@ class BT7274Controller(QObject):
     def _on_subtitle(self, text: str) -> None:
         if self._closing:
             return
+        if self._state == AgentState.LISTENING:
+            # Старый ответ не должен перекрывать открытый канал нового приказа.
+            LOG.info("Субтитр устаревшей сессии проигнорирован")
+            return
         if self._state == AgentState.THINKING:
             self._state = AgentState.SPEAKING
             LOG.info("Состояние: SPEAKING")
@@ -5626,13 +6739,14 @@ class BT7274Controller(QObject):
                 5000,
             )
 
-    def _on_session_finished(self) -> None:
-        if self._closing:
+    def _on_session_finished(self, token: int) -> None:
+        if self._closing or token != self._session_token:
             return
         self._recording = False
         self._record_timeout.stop()
         self._state = AgentState.IDLE
         self._refresh_tray_listen_action()
+        self._resume_wake()
         if self._visual_recording:
             LOG.info("Состояние: IDLE, оверлей остаётся: идёт запись OBS")
             return
@@ -5671,13 +6785,16 @@ class BT7274Controller(QObject):
             return
         self._state = AgentState.SPEAKING
         self._refresh_tray_listen_action()
+        self._pause_wake()
         self._signals.subtitle.emit(message)
+        token = self._session_token
 
         def announce() -> None:
             try:
-                self._speak_response(message)
+                # Будильник не должен ждать «естественную паузу».
+                self._speak_response(message, delay=False)
             finally:
-                self._signals.session_finished.emit()
+                self._signals.session_finished.emit(token)
 
         threading.Thread(
             target=announce,
@@ -5693,8 +6810,26 @@ class BT7274Controller(QObject):
         self._application.quit()
 
     def _poll_shutdown_request(self) -> None:
-        """Штатное завершение по флагу командного центра launcher.py."""
-        if self._closing or not SHUTDOWN_REQUEST_PATH.exists():
+        """Штатное завершение и запуск канала по флагам командного центра."""
+        if self._closing:
+            return
+        self._reload_hotkey_from_settings()
+        if LISTEN_REQUEST_PATH.exists():
+            fresh = True
+            try:
+                fresh = (time.time() - LISTEN_REQUEST_PATH.stat().st_mtime) <= 60.0
+            except OSError:
+                pass
+            try:
+                LISTEN_REQUEST_PATH.unlink()
+            except OSError:
+                LOG.warning("Не удалось удалить флаг прослушивания")
+            if fresh:
+                LOG.info("Получен запрос на голосовой канал от командного центра")
+                self._toggle_listen()
+            else:
+                LOG.info("Старый запрос на голосовой канал проигнорирован")
+        if not SHUTDOWN_REQUEST_PATH.exists():
             return
         try:
             SHUTDOWN_REQUEST_PATH.unlink()
@@ -5716,18 +6851,26 @@ class BT7274Controller(QObject):
                 LOG.exception("Не удалось остановить запись OBS при выключении")
             self._visual_recording = False
         self._record_timeout.stop()
+        self._vad_timer.stop()
+        if self._wake is not None:
+            try:
+                self._wake.stop()
+            except Exception:
+                LOG.debug("Не удалось остановить слушатель позывного", exc_info=True)
+            self._wake = None
         self._overlay_hide_timer.stop()
         self._recording = False
         try:
             self._recorder.cancel()
         except Exception:
             LOG.exception("Ошибка закрытия микрофона")
-        for remover in self._hotkey_removers:
+        for remover in self._hotkey_removers + self._talk_key_removers:
             try:
                 remover()
             except Exception:
                 pass
         self._hotkey_removers.clear()
+        self._talk_key_removers.clear()
         try:
             sd.stop()
         except Exception:
@@ -5765,8 +6908,47 @@ def install_exception_hook() -> None:
     sys.excepthook = handle_exception
 
 
+def asr_selftest(wav_path: str) -> int:
+    """
+    Самопроверка распознавания без микрофона: wav-файл → текст в журнал.
+
+    Используется для проверки сборки: ``BT-7274_Command.exe --self-test-asr file.wav``.
+    """
+    try:
+        engine = AsrEngine()
+        loaded = engine.preload()
+        path = Path(wav_path)
+        audio, rate = sf.read(str(path), dtype="float32", always_2d=False)
+        samples = np.asarray(audio, dtype=np.float32).reshape(-1)
+        if samples.ndim > 1:
+            samples = samples.mean(axis=1)
+        if int(rate) != AUDIO_SAMPLE_RATE:
+            samples = resample_audio(samples, int(rate), AUDIO_SAMPLE_RATE)
+        started = time.perf_counter()
+        text = engine.transcribe(samples)
+        elapsed = time.perf_counter() - started
+        LOG.info(
+            "ASR self-test: engine=%s, preload=%s, duration=%.2f с, время=%.2f с, текст=%s",
+            engine.engine_name,
+            loaded,
+            len(samples) / AUDIO_SAMPLE_RATE,
+            elapsed,
+            text or "<пусто>",
+        )
+        return 0
+    except Exception:
+        LOG.exception("ASR self-test завершился ошибкой")
+        return 1
+
+
 def main() -> int:
     LOG.info("Старт БТ-7274 %s", APP_VERSION)
+    if "--self-test-asr" in sys.argv:
+        index = sys.argv.index("--self-test-asr")
+        if index + 1 >= len(sys.argv):
+            LOG.error("ASR self-test: не указан путь к wav-файлу")
+            return 2
+        return asr_selftest(sys.argv[index + 1])
     install_exception_hook()
     application = QApplication(sys.argv)
     application.setApplicationName(APP_NAME)
@@ -5781,7 +6963,9 @@ def main() -> int:
             None,
             APP_NAME,
             "БТ-7274 уже запущен.\n\n"
-            "Управление: F1 — канал пилота, Ctrl+Shift+Q — выход.\n"
+            "Управление: выбранная клавиша рации (по умолчанию F1) — канал пилота, "
+            "ЛКМ по иконке в трее — слушать, "
+            "Ctrl+Shift+Q — выход.\n"
             "Иконка титана находится в системном трее.",
         )
         return 0

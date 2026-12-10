@@ -3,7 +3,15 @@ widgets.py — общие элементы интерфейса: неоновы�
 """
 
 from PySide6.QtCore import QPointF, QRectF, QSize, Qt, Signal
-from PySide6.QtGui import QColor, QFont, QPainter, QPen, QPixmap, QPolygonF
+from PySide6.QtGui import (
+    QColor,
+    QFont,
+    QPainter,
+    QPainterPath,
+    QPen,
+    QPixmap,
+    QPolygonF,
+)
 from PySide6.QtWidgets import (
     QFrame,
     QGraphicsDropShadowEffect,
@@ -14,7 +22,14 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from config import ALERT_RED, MUTED_GREY, NEON_BLUE, NEON_GREEN, THUMB_HEIGHT, THUMB_WIDTH
+from config import (
+    ALERT_RED,
+    MUTED_GREY,
+    NEON_BLUE,
+    NEON_GREEN,
+    THUMB_HEIGHT,
+    THUMB_WIDTH,
+)
 
 
 def add_glow(widget, color=NEON_BLUE, radius=18):
@@ -300,3 +315,277 @@ class VideoRow(QFrame):
         if event.button() == Qt.LeftButton:
             self.clicked.emit(self.path)
         super().mousePressEvent(event)
+
+
+def _cut_path(rect, cut):
+    x1, y1, x2, y2 = rect.left(), rect.top(), rect.right(), rect.bottom()
+    path = QPainterPath()
+    path.moveTo(x1 + cut, y1)
+    path.lineTo(x2 - cut, y1)
+    path.lineTo(x2, y1 + cut)
+    path.lineTo(x2, y2 - cut)
+    path.lineTo(x2 - cut, y2)
+    path.lineTo(x1 + cut, y2)
+    path.lineTo(x1, y2 - cut)
+    path.lineTo(x1, y1 + cut)
+    path.closeSubpath()
+    return path
+
+
+class HudPanel(QFrame):
+    """HUD-панель со срезанными углами и неоновой рамкой."""
+
+    def __init__(
+        self,
+        accent=NEON_BLUE,
+        *,
+        cut=12,
+        fill="rgba(10, 22, 36, 220)",
+        border_alpha=170,
+        parent=None,
+    ):
+        super().__init__(parent)
+        self._accent = QColor(accent)
+        self._cut = float(cut)
+        self._fill = QColor(fill)
+        self._border_alpha = int(border_alpha)
+        self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, False)
+        self.setStyleSheet("background: transparent;")
+
+    def set_accent(self, accent):
+        self._accent = QColor(accent)
+        self.update()
+
+    def paintEvent(self, event):
+        del event
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        rect = QRectF(self.rect()).adjusted(1.0, 1.0, -1.0, -1.0)
+        path = _cut_path(rect, min(self._cut, rect.width() / 4, rect.height() / 4))
+        painter.fillPath(path, self._fill)
+
+        border = QColor(self._accent)
+        border.setAlpha(self._border_alpha)
+        painter.setPen(QPen(border, 1.2))
+        painter.drawPath(path)
+
+        accent = QColor(self._accent)
+        accent.setAlpha(220)
+        painter.setPen(QPen(accent, 2.0))
+        painter.drawLine(
+            QPointF(rect.left() + self._cut + 2, rect.top()),
+            QPointF(rect.left() + min(rect.width() * 0.45, 180.0), rect.top()),
+        )
+        painter.drawLine(
+            QPointF(rect.left(), rect.top() + self._cut + 2),
+            QPointF(rect.left(), rect.top() + min(rect.height() * 0.35, 52.0)),
+        )
+        painter.end()
+
+
+class StatusChip(QFrame):
+    """Компактный статус-чип с точкой."""
+
+    def __init__(self, label, value="OFF", color=MUTED_GREY, parent=None):
+        super().__init__(parent)
+        self._dot_color = QColor(color)
+        self.setStyleSheet("background: transparent; border: none;")
+        layout = QHBoxLayout(self)
+        layout.setContentsMargins(8, 3, 8, 3)
+        layout.setSpacing(6)
+        self._dot = QLabel("●")
+        self._dot.setFixedWidth(12)
+        self._dot.setStyleSheet(
+            f"color: {color}; font-family: Consolas; font-size: 8pt; background: transparent;"
+        )
+        self._label = QLabel(label)
+        self._label.setStyleSheet(
+            f"color: {MUTED_GREY}; font-family: Consolas; font-size: 7pt; background: transparent;"
+        )
+        self._value = QLabel(value)
+        self._value.setStyleSheet(
+            f"color: {color}; font-family: Consolas; font-size: 7.5pt; font-weight: bold; background: transparent;"
+        )
+        layout.addWidget(self._dot)
+        layout.addWidget(self._label)
+        layout.addWidget(self._value, 1)
+
+    def set_state(self, value, color):
+        self._dot_color = QColor(color)
+        self._dot.setStyleSheet(
+            f"color: {color}; font-family: Consolas; font-size: 8pt; background: transparent;"
+        )
+        self._value.setText(value)
+        self._value.setStyleSheet(
+            f"color: {color}; font-family: Consolas; font-size: 7.5pt; font-weight: bold; background: transparent;"
+        )
+
+    def set_pulse(self, alpha):
+        c = QColor(self._dot_color)
+        c.setAlpha(max(60, min(255, int(alpha))))
+        self._dot.setStyleSheet(
+            f"color: rgba({c.red()},{c.green()},{c.blue()},{c.alpha()});"
+            " font-family: Consolas; font-size: 8pt; background: transparent;"
+        )
+
+
+class TelemetryBar(QWidget):
+    """Телеметрия с подписью, значением и тонким баром."""
+
+    def __init__(self, label, value="--", color=NEON_BLUE, parent=None):
+        super().__init__(parent)
+        self._color = QColor(color)
+        self._ratio = 0.0
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(2)
+        top = QHBoxLayout()
+        top.setContentsMargins(0, 0, 0, 0)
+        top.setSpacing(4)
+        self._label = QLabel(label)
+        self._label.setStyleSheet(
+            f"color: {MUTED_GREY}; font-family: Consolas; font-size: 7pt; background: transparent;"
+        )
+        self._value = QLabel(value)
+        self._value.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+        self._value.setStyleSheet(
+            f"color: {color}; font-family: Consolas; font-size: 7.5pt; font-weight: bold; background: transparent;"
+        )
+        top.addWidget(self._label)
+        top.addWidget(self._value, 1)
+        layout.addLayout(top)
+        self._bar = QFrame()
+        self._bar.setFixedHeight(4)
+        self._bar.setStyleSheet("background: rgba(77, 184, 255, 25); border: none;")
+        layout.addWidget(self._bar)
+
+    def set_value(self, value, color, ratio=None):
+        self._color = QColor(color)
+        self._value.setText(value)
+        self._value.setStyleSheet(
+            f"color: {color}; font-family: Consolas; font-size: 7.5pt; font-weight: bold; background: transparent;"
+        )
+        if ratio is None:
+            ratio = self._ratio
+        self._ratio = max(0.0, min(1.0, float(ratio)))
+        self._bar.setStyleSheet(
+            f"background: qlineargradient(x1:0,y1:0,x2:1,y2:0,"
+            f" stop:0 {color}, stop:{max(0.001, self._ratio)} {color},"
+            f" stop:{min(1.0, self._ratio + 0.001)} rgba(77,184,255,25), stop:1 rgba(77,184,255,25));"
+            " border: none;"
+        )
+
+
+class ActionCard(QPushButton):
+    """Карточка быстрого действия в HUD-стиле."""
+
+    def __init__(
+        self,
+        code,
+        title,
+        subtitle,
+        accent=NEON_BLUE,
+        *,
+        primary=False,
+        danger=False,
+        parent=None,
+    ):
+        super().__init__(parent)
+        self._code = str(code)
+        self._title = str(title)
+        self._subtitle = str(subtitle)
+        self._accent = QColor(accent)
+        self._primary = bool(primary)
+        self._danger = bool(danger)
+        self._hover = False
+        self.setCursor(Qt.PointingHandCursor)
+        self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+        self.setMinimumHeight(68)
+        self.setStyleSheet("QPushButton { background: transparent; border: none; }")
+
+    def set_content(self, code, title, subtitle):
+        """Меняет подписи карточки без пересоздания виджета."""
+        self._code = str(code)
+        self._title = str(title)
+        self._subtitle = str(subtitle)
+        self.update()
+
+    def enterEvent(self, event):
+        self._hover = True
+        self.update()
+        super().enterEvent(event)
+
+    def leaveEvent(self, event):
+        self._hover = False
+        self.update()
+        super().leaveEvent(event)
+
+    def paintEvent(self, event):
+        del event
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        rect = QRectF(self.rect()).adjusted(1.0, 1.0, -1.0, -1.0)
+        enabled = self.isEnabled()
+        accent = QColor(self._accent) if enabled else QColor(MUTED_GREY)
+        active = (self._hover or self._primary) and enabled
+        path = _cut_path(rect, 10.0)
+
+        fill = QColor(12, 40, 64, 235) if active else QColor(10, 22, 36, 215)
+        if self._danger:
+            fill = QColor(55, 18, 24, 235) if active else QColor(34, 12, 16, 215)
+        painter.fillPath(path, fill)
+
+        border = QColor(accent)
+        border.setAlpha(230 if active else 140)
+        painter.setPen(QPen(border, 1.6 if active else 1.1))
+        painter.drawPath(path)
+
+        painter.setPen(QPen(accent, 2.0 if active else 1.4))
+        painter.drawLine(
+            QPointF(rect.left() + 12, rect.top() + 1),
+            QPointF(rect.left() + min(rect.width() * 0.55, 150.0), rect.top() + 1),
+        )
+
+        code_font = QFont("Consolas", 8)
+        code_font.setBold(True)
+        painter.setFont(code_font)
+        painter.setPen(accent)
+        painter.drawText(
+            QRectF(rect.left() + 12, rect.top() + 8, 32, 16),
+            Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
+            self._code,
+        )
+
+        title_font = QFont("Bahnschrift", 10)
+        title_font.setBold(True)
+        painter.setFont(title_font)
+        title_color = QColor("#eafcff") if active else QColor(NEON_BLUE)
+        if self._danger and not active:
+            title_color = QColor(ALERT_RED)
+        painter.setPen(title_color)
+        painter.drawText(
+            QRectF(rect.left() + 12, rect.top() + 24, rect.width() - 24, 20),
+            Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
+            self._title,
+        )
+
+        sub_font = QFont("Consolas", 7)
+        painter.setFont(sub_font)
+        sub_color = QColor(185, 214, 230) if active else QColor(MUTED_GREY)
+        painter.setPen(sub_color)
+        painter.drawText(
+            QRectF(rect.left() + 12, rect.top() + 44, rect.width() - 24, 16),
+            Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
+            self._subtitle,
+        )
+
+        painter.setPen(QPen(accent, 1.5))
+        painter.drawLine(
+            QPointF(rect.right() - 14, rect.bottom() - 1),
+            QPointF(rect.right() - 1, rect.bottom() - 1),
+        )
+        painter.drawLine(
+            QPointF(rect.right() - 1, rect.bottom() - 14),
+            QPointF(rect.right() - 1, rect.bottom() - 1),
+        )
+        painter.end()

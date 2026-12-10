@@ -14,6 +14,9 @@ pycaw==20260927
 psutil==7.2.2
 pyperclip==1.11.0
 
+# Быстрый ASR (опционально): русские модели GigaAM/Parakeet, ~4x быстрее Whisper на CPU.
+sherpa-onnx==2.0.3
+
 # Для GPU-Whisper (опционально, Windows x64):
 # nvidia-cublas-cu12==12.9.2.10
 # nvidia-cudnn-cu12==9.28.1.4

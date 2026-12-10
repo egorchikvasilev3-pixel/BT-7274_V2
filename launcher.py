@@ -21,8 +21,8 @@ from config import (
     BG_TOP,
     LINK_CHECK_INTERVAL_MS,
     MAIN_SCRIPT,
+    MENU_SCAN_INTERVAL_MS,
     BASE_DIR,
-    MUTED_GREY,
     NEON_BLUE,
     NEON_GREEN,
     WARN_AMBER,
@@ -49,12 +49,35 @@ from screens import (
     HistoryScreen,
     MenuScreen,
     SettingsScreen,
+    SystemsScreen,
     VideoScreen,
 )
 
 SHUTDOWN_REQUEST_FILE = os.path.join(BASE_DIR, "data", "shutdown.request")
+LISTEN_REQUEST_FILE = os.path.join(BASE_DIR, "data", "listen.request")
 GRACEFUL_SHUTDOWN_SECONDS = 5.0
 TELEMETRY_INTERVAL_SECONDS = 1.6
+
+
+def request_bt_listen():
+    """Создаёт флаг, по которому агент открывает голосовой канал."""
+    try:
+        os.makedirs(os.path.dirname(LISTEN_REQUEST_FILE), exist_ok=True)
+        with open(LISTEN_REQUEST_FILE, "w", encoding="utf-8") as flag:
+            flag.write("listen\n")
+        return True
+    except OSError:
+        return False
+
+
+def clear_bt_listen_request():
+    """Удаляет старый флаг прослушивания."""
+    try:
+        os.remove(LISTEN_REQUEST_FILE)
+    except FileNotFoundError:
+        pass
+    except OSError:
+        pass
 
 
 def request_bt_shutdown():
@@ -117,12 +140,14 @@ class LauncherWindow(QWidget):
         self.gallery = GalleryScreen()
         self.videos = VideoScreen()
         self.settings = SettingsScreen(BASE_DIR)
+        self.systems = SystemsScreen(BASE_DIR)
         for screen in (
             self.menu,
             self.history,
             self.gallery,
             self.videos,
             self.settings,
+            self.systems,
         ):
             self.stack.addWidget(screen)
 
@@ -138,6 +163,11 @@ class LauncherWindow(QWidget):
         self.link_timer.start(LINK_CHECK_INTERVAL_MS)
         self.refresh_link_status()
 
+        self._scan_phase = 0
+        self.scan_timer = QTimer(self)
+        self.scan_timer.timeout.connect(self._tick_scan)
+        self.scan_timer.start(MENU_SCAN_INTERVAL_MS)
+
         self.telemetry_bridge.updated.connect(self.menu.update_telemetry)
         self._telemetry_stop = threading.Event()
         self._telemetry_thread = threading.Thread(
@@ -147,6 +177,8 @@ class LauncherWindow(QWidget):
         )
         self._telemetry_thread.start()
         self.center_on_screen()
+        self._auto_start_done = False
+        QTimer.singleShot(1200, self._auto_start_bt)
 
     def connect_signals(self):
         """Связывает кнопки экранов с действиями лаунчера."""
@@ -156,10 +188,12 @@ class LauncherWindow(QWidget):
         self.menu.videos_requested.connect(self.show_videos)
         self.menu.ollama_requested.connect(self.check_ollama_async)
         self.menu.settings_requested.connect(self.show_settings)
+        self.menu.systems_requested.connect(self.show_systems)
         self.menu.exit_requested.connect(self.exit_launcher)
         self.history.back_requested.connect(self.show_menu)
         self.gallery.back_requested.connect(self.show_menu)
         self.videos.back_requested.connect(self.show_menu)
+        self.systems.back_requested.connect(self.show_menu)
         self.videos.video_requested.connect(self.play_video)
         self.settings.back_requested.connect(self.show_menu)
         self.settings.saved.connect(self.on_settings_saved)
@@ -171,8 +205,14 @@ class LauncherWindow(QWidget):
         y = screen.y() + (screen.height() - self.height()) // 2
         self.move(x, y)
 
+    def _tick_scan(self):
+        if not self.isVisible():
+            return
+        self._scan_phase = (self._scan_phase + 3) % max(1, self.height() + 120)
+        self.update()
+
     def paintEvent(self, event):
-        """Рисует фон, сканлайны и угловые маркеры кабины титана."""
+        """Рисует фон, сканлайны, sweep и угловые маркеры кабины титана."""
         painter = QPainter(self)
         painter.setRenderHint(QPainter.Antialiasing)
         gradient = QLinearGradient(0, 0, 0, self.height())
@@ -180,11 +220,19 @@ class LauncherWindow(QWidget):
         gradient.setColorAt(1.0, QColor(BG_BOTTOM))
         painter.fillRect(self.rect(), QBrush(gradient))
 
-        scan_pen = QPen(QColor(77, 184, 255, 22))
+        scan_pen = QPen(QColor(77, 184, 255, 20))
         scan_pen.setWidth(1)
         painter.setPen(scan_pen)
         for y in range(0, self.height(), 4):
             painter.drawLine(0, y, self.width(), y)
+
+        # subtle moving sweep
+        sweep_y = self._scan_phase - 60
+        sweep = QLinearGradient(0, sweep_y - 60, 0, sweep_y + 60)
+        sweep.setColorAt(0.0, QColor(77, 184, 255, 0))
+        sweep.setColorAt(0.5, QColor(77, 184, 255, 18))
+        sweep.setColorAt(1.0, QColor(77, 184, 255, 0))
+        painter.fillRect(0, max(0, sweep_y - 60), self.width(), 120, QBrush(sweep))
 
         corner_pen = QPen(QColor(NEON_BLUE))
         corner_pen.setWidth(2)
@@ -238,6 +286,12 @@ class LauncherWindow(QWidget):
         self.settings.reload()
         self.stack.setCurrentWidget(self.settings)
 
+    def show_systems(self):
+        """Открывает диагностику подсистем и сразу запускает проверки."""
+        self.systems.reload()
+        self.stack.setCurrentWidget(self.systems)
+        self.menu.show_log("ДИАГНОСТИКА СИСТЕМ ЗАПУЩЕНА.", NEON_BLUE)
+
     def on_settings_saved(self, message):
         """Показывает подтверждение сохранения на главном экране."""
         self.menu.show_log(str(message), NEON_GREEN)
@@ -249,13 +303,31 @@ class LauncherWindow(QWidget):
         except OSError as error:
             self.menu.show_log(f"ОШИБКА ВОСПРОИЗВЕДЕНИЯ: {error}", ALERT_RED)
 
+    def _auto_start_bt(self):
+        """Поднимает нейролинк сразу после открытия центра, без лишнего клика."""
+        if self._auto_start_done or self.is_bt_running():
+            return
+        self._auto_start_done = True
+        self.menu.show_log("АВТОЗАПУСК НЕЙРОЛИНКА...", NEON_BLUE)
+        self.start_bt()
+
     def start_bt(self):
-        """Запускает main.py в фоне через subprocess.Popen без консоли."""
+        """Запускает агент или отправляет ему команду «Слушать»."""
         if self.is_bt_running():
-            self.menu.show_log("БТ УЖЕ АКТИВЕН. ПОВТОРНАЯ ИНИЦИАЛИЗАЦИЯ НЕ ТРЕБУЕТСЯ.", NEON_GREEN)
+            if request_bt_listen():
+                self.menu.show_log(
+                    "КОМАНДА «СЛУШАТЬ» ОТПРАВЛЕНА БТ. ГОВОРИТЕ ПОСЛЕ СИГНАЛА.",
+                    NEON_GREEN,
+                )
+            else:
+                self.menu.show_log(
+                    "НЕ УДАЛОСЬ ОТПРАВИТЬ КОМАНДУ «СЛУШАТЬ». ОТКРОЙТЕ ТРЕЙ.",
+                    ALERT_RED,
+                )
             self.refresh_link_status()
             return
         clear_bt_shutdown_request()
+        clear_bt_listen_request()
         try:
             self.proc = subprocess.Popen(
                 build_agent_command(),
@@ -350,6 +422,7 @@ class LauncherWindow(QWidget):
         self.proc = None
         terminate_bt_by_lock()
         clear_bt_shutdown_request()
+        clear_bt_listen_request()
 
     def exit_launcher(self):
         """Завершает БТ и весь лаунчер."""
@@ -366,7 +439,7 @@ class LauncherWindow(QWidget):
 
 def main():
     """Точка входа: командный центр или встроенный голосовой агент в режиме --agent."""
-    if "--agent" in sys.argv:
+    if "--agent" in sys.argv or "--self-test-asr" in sys.argv:
         # Встроенный exe запускает сам себя без внешнего Python и main.py.
         sys.argv = [argument for argument in sys.argv if argument != "--agent"]
         from main import main as agent_main

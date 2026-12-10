@@ -30,6 +30,9 @@ from typing import Any
 
 import numpy as np
 import soundfile as sf
+
+import cache_maintenance
+
 try:
     import torch
     TORCH_AVAILABLE = True
@@ -42,38 +45,91 @@ ROOT = Path(getattr(sys, "_MEIPASS", Path(__file__).resolve().parent))
 APP_DIR = Path(sys.executable).resolve().parent if getattr(sys, "frozen", False) else ROOT
 MODEL_DIR = ROOT / "models" / "Qwen3-TTS-12Hz-0.6B-Base"
 PIPER_DIR = ROOT / "models" / "piper"
-PIPER_MODEL = Path(
-    os.environ.get(
-        "BT7274_PIPER_MODEL",
-        str(PIPER_DIR / "bt7274-ru-medium.onnx" if (PIPER_DIR / "bt7274-ru-medium.onnx").exists() else PIPER_DIR / "ru_RU-ruslan-medium.onnx"),
-    )
-)
+def _default_piper_model() -> Path:
+    """Новый чистый голос приоритетнее старого «радийного», затем запасной ru_RU."""
+    for name in ("bt7274-ru-clean.onnx", "bt7274-ru-medium.onnx", "ru_RU-ruslan-medium.onnx"):
+        candidate = PIPER_DIR / name
+        if candidate.exists():
+            return candidate
+    return PIPER_DIR / "bt7274-ru-clean.onnx"
+
+
+PIPER_MODEL = Path(os.environ.get("BT7274_PIPER_MODEL") or _default_piper_model())
 REF_AUDIO = ROOT / "reference" / "bt_ru_reference_7s.wav"
 REF_META = ROOT / "reference" / "bt_ru_reference_7s.json"
 CACHE_DIR = APP_DIR / "voice_cache"
-LOG_PATH = APP_DIR / "voice_server.log"
+LOG_PATH = APP_DIR / "logs" / "voice_server.log"
 
-_default_engine = "piper" if (PIPER_DIR / "bt7274-ru-medium.onnx").exists() else "qwen"
+
+def _find_espeak_data_dir() -> Path | None:
+    """Ищет данные espeak-ng и в собранном сайдкаре, и в dev-окружении.
+
+    PyInstaller может положить их как в ``piper/espeak-ng-data``, так и в
+    корень ``_internal``. Без явного пути Piper молча возвращает пустое аудио.
+    """
+    candidates: list[Path] = []
+    override = os.environ.get("BT7274_ESPEAK_DATA", "").strip()
+    if override:
+        candidates.append(Path(override))
+    candidates.extend(
+        (
+            ROOT / "piper" / "espeak-ng-data",
+            ROOT / "espeak-ng-data",
+            APP_DIR / "espeak-ng-data",
+            APP_DIR / "_internal" / "espeak-ng-data",
+        )
+    )
+    try:
+        import piper
+
+        candidates.append(Path(piper.__file__).resolve().parent / "espeak-ng-data")
+    except Exception:
+        pass
+    for candidate in candidates:
+        try:
+            if candidate.is_dir():
+                return candidate
+        except OSError:
+            continue
+    return None
+
+_default_engine = "piper" if PIPER_MODEL.exists() else "qwen"
 ENGINE = os.environ.get("BT7274_TTS_ENGINE", _default_engine).strip().lower()
 if ENGINE not in {"piper", "qwen"}:
     ENGINE = _default_engine
+# Профиль окраски голоса: classic — старый «радийный», clean — меньше низа,
+# presence — максимальная разборчивость на чистом голосе.
+VOICE_PROFILE = os.environ.get("BT7274_VOICE_PROFILE", "clean").strip().lower()
+if VOICE_PROFILE not in {"classic", "clean", "presence"}:
+    VOICE_PROFILE = "clean"
 MODEL_VERSION = (
-    f"piper-{PIPER_MODEL.stem}-v3-clear-calm"
+    f"piper-{PIPER_MODEL.stem}-v5-{VOICE_PROFILE}"
     if ENGINE == "piper"
-    else "qwen3-tts-0.6b-base-ru-bt-v5-icl"
+    else "qwen3-tts-0.6b-base-ru-bt-v6-icl"
 )
 REFERENCE_VERSION = "bt-ru-ideal-v3-trim1"
 MAX_TEXT = 500
 DEFAULT_VARIANT = "mild"
 DEFAULT_IDLE_UNLOAD_SECONDS = 900
 
+
+class UnpronounceableError(ValueError):
+    """Текст невозможно озвучить: после нормализации не осталось произносимых фонем."""
+
+try:
+    LOG_PATH.parent.mkdir(parents=True, exist_ok=True)
+    _log_handlers: list[logging.Handler] = [
+        logging.StreamHandler(),
+        logging.FileHandler(LOG_PATH, encoding="utf-8"),
+    ]
+except OSError:
+    # Каталог логов недоступен (например, сборка только для чтения) — пишем в stderr.
+    _log_handlers = [logging.StreamHandler()]
+
 logging.basicConfig(
     level=logging.INFO,
     format="%(asctime)s %(levelname)s %(message)s",
-    handlers=[
-        logging.StreamHandler(),
-        logging.FileHandler(LOG_PATH, encoding="utf-8"),
-    ],
+    handlers=_log_handlers,
 )
 LOG = logging.getLogger("bt_voice_server")
 
@@ -90,6 +146,7 @@ class VoiceService:
             CACHE_DIR.mkdir(parents=True, exist_ok=True)
         except OSError:
             LOG.exception("Не удалось создать каталог голосового кэша: %s", CACHE_DIR)
+        self._prune_cache()
         self._stop = threading.Event()
         self._thread = threading.Thread(
             target=self._idle_worker,
@@ -119,6 +176,13 @@ class VoiceService:
                 else 0
             ),
         }
+
+    def _prune_cache(self) -> None:
+        """Удерживает voice_cache в лимитах, удаляя самые старые фразы."""
+        try:
+            cache_maintenance.prune_cache(CACHE_DIR)
+        except (OSError, TypeError, ValueError):
+            LOG.debug("Не удалось почистить voice_cache", exc_info=True)
 
     def _idle_worker(self) -> None:
         while not self._stop.wait(30.0):
@@ -191,7 +255,16 @@ class VoiceService:
 
         started = time.perf_counter()
         LOG.info("Загрузка Piper из %s", PIPER_MODEL)
-        self._piper_voice = PiperVoice.load(PIPER_MODEL)
+        espeak_dir = _find_espeak_data_dir()
+        if espeak_dir is not None:
+            LOG.info("Piper espeak-ng data: %s", espeak_dir)
+            self._piper_voice = PiperVoice.load(
+                PIPER_MODEL,
+                espeak_data_dir=espeak_dir,
+            )
+        else:
+            LOG.warning("espeak-ng data не найдена, использую путь piper по умолчанию")
+            self._piper_voice = PiperVoice.load(PIPER_MODEL)
         LOG.info("Piper готов за %.2f с", time.perf_counter() - started)
 
     def _unload_locked(self) -> None:
@@ -214,15 +287,52 @@ class VoiceService:
             raw_clean = raw_clean[:MAX_TEXT].rsplit(" ", 1)[0] + "."
         if variant not in {"raw", "mild", "vanguard"}:
             variant = DEFAULT_VARIANT
-        clean = prepare_tts_text(raw_clean) or raw_clean
+        clean = prepare_tts_text(raw_clean)
+        if not clean or not re.search(r"[0-9A-Za-zА-Яа-яЁё]", clean):
+            raise UnpronounceableError("После нормализации не осталось произносимого текста")
 
+        try:
+            return self._synthesize_cached(clean, variant, max_new_tokens)
+        except UnpronounceableError:
+            simplified = _simplify_for_tts(raw_clean)
+            if not simplified or simplified == clean:
+                raise
+            LOG.warning(
+                "Движок не произнёс текст, повтор с упрощённой фразой: %s",
+                simplified,
+            )
+            return self._synthesize_cached(simplified, variant, max_new_tokens)
+
+    def _synthesize_cached(
+        self,
+        clean: str,
+        variant: str,
+        max_new_tokens: int | None,
+    ) -> tuple[bytes, dict[str, Any]]:
+        """Синтез с дисковым кэшем по версии модели, варианту и тексту."""
         cache_key = hashlib.sha256(
             f"{MODEL_VERSION}|{REFERENCE_VERSION}|{variant}|{clean}".encode("utf-8")
         ).hexdigest()[:32]
         cache_path = CACHE_DIR / f"{cache_key}.wav"
         if cache_path.exists() and cache_path.stat().st_size > 2048:
             data = cache_path.read_bytes()
-            return data, {"cached": True, "variant": variant, "text": clean, "engine": ENGINE}
+            # Длительность нужна вызывающей стороне так же, как при живом синтезе:
+            # по ней считается бюджет ответа и заполняется журнал.
+            duration = 0.0
+            try:
+                with sf.SoundFile(io.BytesIO(data)) as handle:
+                    duration = float(len(handle)) / float(handle.samplerate)
+            except Exception:  # noqa: BLE001 - кэш может быть повреждён
+                LOG.debug("Не удалось прочитать длительность из кэша", exc_info=True)
+            return data, {
+                "cached": True,
+                "variant": variant,
+                "text": clean,
+                "engine": ENGINE,
+                "duration_s": round(duration, 3),
+                "synth_s": 0.0,
+                "rtf": 0.0,
+            }
 
         with self._lock:
             self._load_locked()
@@ -238,6 +348,7 @@ class VoiceService:
                 cache_path.write_bytes(data)
             except OSError:
                 LOG.exception("Не удалось сохранить кэш")
+            self._prune_cache()
             return data, info
 
     def _synthesize_piper(self, text: str, variant: str) -> tuple[bytes, dict[str, Any]]:
@@ -266,9 +377,12 @@ class VoiceService:
                 pause = 0.20 if re.search(r"[.!?…]\s*$", chunk) else 0.12
                 pieces.append(np.zeros(int(sample_rate * pause), dtype=np.float32))
         if not pieces:
-            raise RuntimeError("Piper не вернул аудио")
+            raise UnpronounceableError("Piper не вернул ни одного фрагмента аудио")
         audio = np.concatenate(pieces) if len(pieces) > 1 else pieces[0]
+        if audio.size < int(sample_rate * 0.05):
+            raise UnpronounceableError("Piper вернул пустое аудио")
         audio = apply_variant(audio, sample_rate, variant)
+        audio = _normalize_loudness(audio, sample_rate)
         # Ensure there's a tiny tail so players don't clip the last phoneme.
         tail_pad = np.zeros(int(sample_rate * 0.10), dtype=np.float32)
         audio = np.concatenate([audio, tail_pad])
@@ -465,6 +579,15 @@ def _quantity_words(token: str, forms: tuple[str, str, str]) -> str:
         number = 0
     return f"{_num_token_words(value)} {_plural_form(number, forms)}"
 
+LATIN_LETTER_NAMES = {
+    "A": "а", "B": "бэ", "C": "цэ", "D": "дэ", "E": "е", "F": "эф",
+    "G": "жэ", "H": "аш", "I": "и", "J": "джей", "K": "ка", "L": "эль",
+    "M": "эм", "N": "эн", "O": "о", "P": "пэ", "Q": "кю", "R": "эр",
+    "S": "эс", "T": "тэ", "U": "у", "V": "вэ", "W": "дабл-ю", "X": "икс",
+    "Y": "игрек", "Z": "зэд",
+}
+
+
 def prepare_tts_text(text: str) -> str:
     value = " ".join(str(text or "").split()).strip()
     if not value:
@@ -518,6 +641,41 @@ def prepare_tts_text(text: str) -> str:
             value,
             flags=re.IGNORECASE,
         )
+    # Время: 22:10 -> двадцать два часа десять минут.
+    def _time_ru(match: re.Match[str]) -> str:
+        hours, minutes = int(match.group(1)), int(match.group(2))
+        if hours > 23 or minutes > 59:
+            return match.group(0)
+        if hours == 0 and minutes:
+            return _quantity_words(str(minutes), ("минута", "минуты", "минут"))
+        spoken = _quantity_words(str(hours), ("час", "часа", "часов"))
+        if minutes:
+            spoken += " " + _quantity_words(
+                str(minutes), ("минута", "минуты", "минут")
+            )
+        return spoken
+
+    value = re.sub(r"\b([01]?\d|2[0-3]):([0-5]\d)\b", _time_ru, value)
+    # Диск C: -> диск цэ.
+    value = re.sub(
+        r"\b([A-Za-z]):(?=\s|$)",
+        lambda m: "диск " + LATIN_LETTER_NAMES.get(m.group(1).upper(), m.group(1)),
+        value,
+    )
+    # Одиночные латинские буквы: титан X -> титан икс.
+    value = re.sub(
+        r"(?<![\w])[A-Za-z](?![\w])",
+        lambda m: LATIN_LETTER_NAMES.get(m.group(0).upper(), m.group(0)),
+        value,
+    )
+    # «Диск C:» уже содержит слово «диск» — не дублируем его.
+    value = re.sub(r"\bдиск\s+диск\s+", "диск ", value, flags=re.IGNORECASE)
+    for abbreviation, spoken in (
+        (r"\bт\.\s*д\.", "так далее"),
+        (r"\bт\.\s*п\.", "тому подобное"),
+        (r"\bт\.\s*е\.", "то есть"),
+    ):
+        value = re.sub(abbreviation, spoken, value, flags=re.IGNORECASE)
     # Версии: v2.2.0 -> два точка два точка ноль.
     value = re.sub(
         r"\b[vV](\d+(?:\.\d+)+)\b",
@@ -573,6 +731,19 @@ def prepare_tts_text(text: str) -> str:
     value = re.sub(r"\s+([,.;:!?])", r"\1", value)
     value = re.sub(r"\s+", " ", value).strip(" \t\r\n-—:;,")
     return value
+
+_SPEECH_UNSAFE_RE = re.compile(r"[^0-9A-Za-zА-Яа-яЁё\s.,!?;:—–-]+")
+
+
+def _simplify_for_tts(text: str) -> str:
+    """Убирает из фразы всё, что движок не умеет читать: эмодзи, математику, разметку."""
+    value = _SPEECH_UNSAFE_RE.sub(" ", str(text or ""))
+    value = re.sub(r"\s+", " ", value)
+    value = value.strip(" .,;:—–-")
+    if len(value) < 2 or not re.search(r"[A-Za-zА-Яа-яЁё]", value):
+        return ""
+    return value
+
 
 def split_text(text: str, limit: int = 180) -> list[str]:
     clean = " ".join(str(text or "").split()).strip()
@@ -715,34 +886,93 @@ def _fade(samples: np.ndarray, sample_rate: int, seconds: float = 0.012) -> np.n
     return samples
 
 
-def apply_variant(audio: np.ndarray, sample_rate: int, variant: str) -> np.ndarray:
+def _normalize_loudness(
+    samples: np.ndarray,
+    sample_rate: int,
+    target_dbfs: float = -20.0,
+    max_gain_db: float = 12.0,
+) -> np.ndarray:
+    """
+    Выравнивает громкость фраз, чтобы длинные ответы не прыгали по уровню.
+
+    RMS считается только по активным участкам (паузы игнорируются), громкость
+    двигается не более чем на max_gain_db, пики подрезаются по 0.97.
+    """
+    audio = np.asarray(samples, dtype=np.float32).reshape(-1)
+    if audio.size < 256 or sample_rate <= 0:
+        return audio
+    frame = max(1, int(sample_rate * 0.03))
+    usable = audio.size - (audio.size % frame)
+    if usable < frame * 4:
+        return audio
+    frames = audio[:usable].reshape(-1, frame)
+    rms_frames = np.sqrt(np.mean(np.square(frames), axis=1) + 1e-12)
+    active = rms_frames[rms_frames > 0.004]
+    if active.size == 0:
+        return audio
+    rms = float(np.sqrt(np.mean(np.square(active)) + 1e-12))
+    target = float(10.0 ** (target_dbfs / 20.0))
+    gain = target / max(rms, 1e-6)
+    lower = 10.0 ** (-max_gain_db / 20.0)
+    upper = 10.0 ** (max_gain_db / 20.0)
+    gain = float(np.clip(gain, lower, upper))
+    if abs(gain - 1.0) < 0.02:
+        return audio
+    return np.clip(audio * gain, -0.97, 0.97).astype(np.float32)
+
+
+def _soft_limit(samples: np.ndarray, limit: float) -> np.ndarray:
+    limit = float(min(max(limit, 0.05), 0.999))
+    magnitude = np.abs(samples)
+    over = magnitude > limit
+    if np.any(over):
+        shaped = limit + (1.0 - limit) * np.tanh((magnitude[over] - limit) / (1.0 - limit))
+        samples = samples.copy()
+        samples[over] = np.sign(samples[over]) * shaped
+    return samples
+
+
+def _voice_chain(samples: np.ndarray, sample_rate: int) -> np.ndarray:
+    """Тембр БТ: убираем бубнёж снизу и вытягиваем разборчивость на согласных."""
     import scipy.signal as signal
 
+    high = min(10500.0, sample_rate * 0.46)
+    # Воздух срезаем ниже Найквиста: на 16 кГц фильтр 10 кГц уже невалиден.
+    air = min(10000.0, sample_rate * 0.45)
+    if VOICE_PROFILE == "classic":
+        sos = signal.butter(2, [55.0, high], btype="bandpass", fs=sample_rate, output="sos")
+        samples = signal.sosfilt(sos, samples)
+        samples = _peaking_eq(samples, sample_rate, 130.0, 0.8, 1.0)
+        samples = _peaking_eq(samples, sample_rate, 2800.0, 1.0, 1.5)
+        return _peaking_eq(samples, sample_rate, 6800.0, 1.2, -1.0)
+
+    low = 70.0 if VOICE_PROFILE == "clean" else 85.0
+    sos = signal.butter(3, low, btype="highpass", fs=sample_rate, output="sos")
+    samples = signal.sosfilt(sos, samples)
+    if VOICE_PROFILE == "clean":
+        samples = _peaking_eq(samples, sample_rate, 140.0, 1.0, -1.5)
+        samples = _peaking_eq(samples, sample_rate, 2800.0, 1.0, 1.8)
+        samples = _peaking_eq(samples, sample_rate, 6800.0, 1.2, -1.0)
+        return _peaking_eq(samples, sample_rate, air, 0.9, -1.5)
+
+    samples = _peaking_eq(samples, sample_rate, 120.0, 1.1, -2.0)
+    samples = _peaking_eq(samples, sample_rate, 220.0, 1.0, 0.8)
+    samples = _peaking_eq(samples, sample_rate, 3000.0, 1.0, 2.2)
+    samples = _peaking_eq(samples, sample_rate, 4500.0, 1.4, 1.2)
+    samples = _peaking_eq(samples, sample_rate, 7000.0, 1.2, -1.2)
+    return _peaking_eq(samples, sample_rate, air, 0.9, -1.5)
+
+
+def apply_variant(audio: np.ndarray, sample_rate: int, variant: str) -> np.ndarray:
     samples = np.nan_to_num(np.asarray(audio, dtype=np.float64).reshape(-1))
     if samples.size < 64:
         return np.clip(samples, -1.0, 1.0).astype(np.float32)
 
     if variant != "raw":
-        # Лёгкая «радио»-окраска без перегруза: тело голоса и разборчивость.
-        sos = signal.butter(
-            2,
-            [55.0, min(10500.0, sample_rate * 0.46)],
-            btype="bandpass",
-            fs=sample_rate,
-            output="sos",
-        )
-        samples = signal.sosfilt(sos, samples)
-        samples = _peaking_eq(samples, sample_rate, 130.0, 0.8, 1.0)
-        samples = _peaking_eq(samples, sample_rate, 2800.0, 1.0, 1.5)
-        # Мягко убираем резкость на «с» и «ш».
-        samples = _peaking_eq(samples, sample_rate, 6800.0, 1.2, -1.0)
+        samples = _voice_chain(samples, sample_rate)
+
         # Прозрачный лимитер: трогаем только пики, не добавляем грязь.
-        limit = 0.82
-        magnitude = np.abs(samples)
-        over = magnitude > limit
-        if np.any(over):
-            shaped = limit + (1.0 - limit) * np.tanh((magnitude[over] - limit) / (1.0 - limit))
-            samples[over] = np.sign(samples[over]) * shaped
+        samples = _soft_limit(samples, 0.84 if VOICE_PROFILE == "clean" else 0.82)
 
     if variant == "vanguard":
         samples = _flanger(samples, sample_rate)
@@ -853,6 +1083,12 @@ class Handler(BaseHTTPRequestHandler):
             self.send_header("X-BT-Voice-Meta", json.dumps(info, ensure_ascii=True))
             self.end_headers()
             self.wfile.write(data)
+        except UnpronounceableError as error:
+            LOG.warning("Текст не произносится: %s", error)
+            self._send_json(
+                HTTPStatus.UNPROCESSABLE_ENTITY,
+                {"ok": False, "error": f"unpronounceable: {error}"},
+            )
         except ValueError as error:
             self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": str(error)})
         except Exception as error:

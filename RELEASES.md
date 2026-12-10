@@ -54,18 +54,18 @@ $git = "$env:LOCALAPPDATA\GitHubDesktop\app-3.6.11\resources\app\git\cmd\git.exe
 
 Релиз `v2.0.3` опубликован: https://github.com/egorchikvasilev3-pixel/BT-7274_V2/releases/tag/v2.0.3
 
-Для следующей версии (пример — `v2.0.3`):
+Для следующей версии (пример — `v2.1.0`):
 
 1. Создайте тег версии:
 
 ```powershell
 $git = "$env:LOCALAPPDATA\GitHubDesktop\app-3.6.11\resources\app\git\cmd\git.exe"
-& $git tag -a v2.0.3 -m "BT-7274 V2.0.3"
-& $git push origin v2.0.3
+& $git tag -a v2.1.0 -m "BT-7274 V2.1.0"
+& $git push origin v2.1.0
 ```
 
 2. На GitHub откройте **Releases → Draft a new release**.
-3. Выберите тег `v2.0.3`, название `BT-7274 V2.0.3`.
+3. Выберите тег `v2.1.0`, название `BT-7274 V2.1.0`.
 4. Прикрепите zip из папки `release\` (внутри exe, `helmet.webp`, `README.md`, `LICENSE`).
 5. Вставьте описание из `release\RELEASE_NOTES.md`, прикрепите `release\SHA256.txt`.
 6. Опубликуйте релиз.
@@ -93,4 +93,4 @@ SHA256: `<вставить из SHA256.txt>`
 
 ## 6. Обновление релиза
 
-Для новой версии повторите сборку, проверку, коммит и создайте тег `v2.0.3` (или следующий). Старые релизы не удаляйте: пользователи смогут вернуться к рабочей версии.
+Для новой версии повторите сборку, проверку, коммит и создайте тег `v2.1.0` (или следующий). Старые релизы не удаляйте: пользователи смогут вернуться к рабочей версии.

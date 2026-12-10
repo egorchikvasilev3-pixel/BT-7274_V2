@@ -27,6 +27,72 @@ DEFAULT_SETTINGS = {
     "browser": "default",
     "music_service": "youtube_music",
     "search_engine": "google",
+    "microphone": "auto",
+    "hotkey": "f1",
+    "vad_silence": "1.5",
+    "wake_word": "off",
+    "reply_delay": "auto",
+}
+
+# Пауза перед озвучкой ответа: делает реакцию БТ естественнее.
+REPLY_DELAY_OPTIONS = {
+    "off": "Без паузы (сразу)",
+    "auto": "Естественная (1.0–2.5 с)",
+    "1.0": "1.0 с",
+    "1.5": "1.5 с",
+    "2.5": "2.5 с",
+}
+REPLY_DELAY_RANGES: dict[str, tuple[float, float] | None] = {
+    "off": None,
+    "auto": (1.0, 2.5),
+    "1.0": (1.0, 1.0),
+    "1.5": (1.5, 1.5),
+    "2.5": (2.5, 2.5),
+}
+
+# Активация голосом: фоновый слушатель позывного «БТ».
+WAKE_OPTIONS = {
+    "off": "Выключено (только клавиша)",
+    "on": "Позывной «БТ»",
+}
+
+# Авто-стоп записи по тишине: «off» — только отпускание клавиши.
+VAD_SILENCE_OPTIONS = {
+    "off": 0.0,
+    "1.0": 1.0,
+    "1.5": 1.5,
+    "2.5": 2.5,
+}
+VAD_SILENCE_LABELS = {
+    "off": "Выключен (отпускать клавишу)",
+    "1.0": "1.0 с тишины",
+    "1.5": "1.5 с тишины",
+    "2.5": "2.5 с тишины",
+}
+
+# Клавиши рации, которые не мешают печатать и не конфликтуют с играми.
+HOTKEY_LABELS = {
+    "f1": "F1",
+    "f2": "F2",
+    "f3": "F3",
+    "f4": "F4",
+    "f5": "F5",
+    "f6": "F6",
+    "f7": "F7",
+    "f8": "F8",
+    "f9": "F9",
+    "f10": "F10",
+    "f11": "F11",
+    "f12": "F12",
+    "caps lock": "Caps Lock",
+    "scroll lock": "Scroll Lock",
+    "pause": "Pause",
+    "insert": "Insert",
+    "home": "Home",
+    "end": "End",
+    "page up": "Page Up",
+    "page down": "Page Down",
+    "`": "Клавиша ` (тильда)",
 }
 
 BROWSER_LABELS = {
@@ -365,6 +431,61 @@ def _settings_path(base_dir=None) -> Path:
     return root / SETTINGS_RELATIVE_PATH
 
 
+def normalize_hotkey(value) -> str:
+    """Приводит название клавиши рации к поддерживаемому виду."""
+    text = " ".join(str(value or "").split()).strip().lower()
+    return text if text in HOTKEY_LABELS else DEFAULT_SETTINGS["hotkey"]
+
+
+def hotkey_label(value) -> str:
+    """Человекочитаемое имя клавиши рации."""
+    return HOTKEY_LABELS[normalize_hotkey(value)]
+
+
+def normalize_vad_silence(value) -> str:
+    """Приводит настройку авто-стопа к поддерживаемому варианту."""
+    text = " ".join(str(value or "").split()).strip().lower().replace(",", ".")
+    return text if text in VAD_SILENCE_OPTIONS else DEFAULT_SETTINGS["vad_silence"]
+
+
+def vad_silence_seconds(value) -> float:
+    """Лимит тишины в секундах; 0 — авто-стоп выключен."""
+    return VAD_SILENCE_OPTIONS[normalize_vad_silence(value)]
+
+
+def vad_silence_label(value) -> str:
+    return VAD_SILENCE_LABELS[normalize_vad_silence(value)]
+
+
+def normalize_wake(value) -> str:
+    """Приводит настройку активации голосом к поддерживаемому варианту."""
+    text = " ".join(str(value or "").split()).strip().lower()
+    return text if text in WAKE_OPTIONS else DEFAULT_SETTINGS["wake_word"]
+
+
+def wake_enabled(value) -> bool:
+    return normalize_wake(value) == "on"
+
+
+def wake_label(value) -> str:
+    return WAKE_OPTIONS[normalize_wake(value)]
+
+
+def normalize_reply_delay(value) -> str:
+    """Приводит настройку паузы перед ответом к поддерживаемому варианту."""
+    text = " ".join(str(value or "").split()).strip().lower().replace(",", ".")
+    return text if text in REPLY_DELAY_OPTIONS else DEFAULT_SETTINGS["reply_delay"]
+
+
+def reply_delay_range(value) -> tuple[float, float] | None:
+    """Диапазон паузы в секундах; None — без паузы."""
+    return REPLY_DELAY_RANGES[normalize_reply_delay(value)]
+
+
+def reply_delay_label(value) -> str:
+    return REPLY_DELAY_OPTIONS[normalize_reply_delay(value)]
+
+
 def load_settings(base_dir=None) -> dict[str, str]:
     """Читает настройки и подставляет значения по умолчанию."""
     payload = {}
@@ -386,6 +507,13 @@ def load_settings(base_dir=None) -> dict[str, str]:
     search_engine = str(payload.get("search_engine") or "").strip().lower()
     if search_engine in SEARCH_ENGINE_LABELS:
         settings["search_engine"] = search_engine
+    microphone = " ".join(str(payload.get("microphone") or "").split()).strip()
+    if microphone:
+        settings["microphone"] = microphone[:300]
+    settings["hotkey"] = normalize_hotkey(payload.get("hotkey"))
+    settings["vad_silence"] = normalize_vad_silence(payload.get("vad_silence"))
+    settings["wake_word"] = normalize_wake(payload.get("wake_word"))
+    settings["reply_delay"] = normalize_reply_delay(payload.get("reply_delay"))
     return settings
 
 
@@ -401,6 +529,13 @@ def save_settings(settings, base_dir=None) -> Path:
         value = str(values.get(key) or "").strip().lower()
         if value in valid:
             payload[key] = value
+    microphone = " ".join(str(values.get("microphone") or "").split()).strip()
+    if microphone:
+        payload["microphone"] = microphone[:300]
+    payload["hotkey"] = normalize_hotkey(values.get("hotkey"))
+    payload["vad_silence"] = normalize_vad_silence(values.get("vad_silence"))
+    payload["wake_word"] = normalize_wake(values.get("wake_word"))
+    payload["reply_delay"] = normalize_reply_delay(values.get("reply_delay"))
 
     path = _settings_path(base_dir)
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -441,6 +576,14 @@ def search_engine_label(engine_key: str) -> str:
         str(engine_key or "google"),
         SEARCH_ENGINE_LABELS["google"],
     )
+
+
+def microphone_label(microphone_key: str) -> str:
+    """Подпись микрофона для журнала и сообщений."""
+    value = " ".join(str(microphone_key or "").split()).strip()
+    if not value or value == "auto":
+        return "автоматически"
+    return value
 
 
 def music_service_speech_label(service_key: str) -> str:

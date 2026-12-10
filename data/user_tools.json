@@ -1,0 +1,33 @@
+{
+  "version": 1,
+  "tools": [
+    {
+      "id": "example_open_url",
+      "name": "Открыть пример сайта",
+      "enabled": false,
+      "triggers": ["открой пример сайта"],
+      "match": "contains",
+      "confirm": false,
+      "response": "Открываю сайт, пилот.",
+      "description": "Пример user tool: открыть URL",
+      "action": {
+        "type": "open_url",
+        "url": "https://example.com"
+      }
+    },
+    {
+      "id": "example_copy_text",
+      "name": "Скопировать email",
+      "enabled": false,
+      "triggers": ["скопируй мой email"],
+      "match": "contains",
+      "confirm": false,
+      "response": "Email скопирован, пилот.",
+      "description": "Пример: копировать текст в буфер",
+      "action": {
+        "type": "copy_text",
+        "text": "pilot@example.com"
+      }
+    }
+  ]
+}

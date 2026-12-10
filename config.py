@@ -22,7 +22,9 @@ SCREENSHOT_PREFIXES = ("screenshot_", "bt_screenshot_")
 VIDEO_PREFIXES = ("clip_", "bt_highlight_")
 
 OLLAMA_TAGS_URL = "http://localhost:11434/api/tags"
-OLLAMA_MODEL = "llama3.2:3b"
+OLLAMA_MODEL = (
+    os.environ.get("BT7274_OLLAMA_MODEL", "llama3.2:3b").strip() or "llama3.2:3b"
+)
 
 WINDOW_TITLE = "БТ-7274 // КОМАНДНЫЙ ЦЕНТР"
 HEADER_TEXT = "МОНИТОР СИСТЕМ VANGUARD"
@@ -32,6 +34,8 @@ HELMET_SIZE = 300
 LINK_CHECK_INTERVAL_MS = 3000
 THUMB_WIDTH = 190
 THUMB_HEIGHT = 120
+MENU_ANIM_INTERVAL_MS = 90
+MENU_SCAN_INTERVAL_MS = 120
 
 NEON_BLUE = "#4db8ff"
 NEON_GREEN = "#39ff88"

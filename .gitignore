@@ -7,6 +7,7 @@ venv/
 
 # Служебные файлы запуска
 .bt7274.lock
+data/*.request
 data/shutdown.request
 data/notes.txt
 data/settings.json
@@ -14,14 +15,32 @@ data/settings.json.tmp
 
 # Сгенерированные данные
 logs/*.log*
+logs/*.out
 bt_voice_cache/*
+voice_cache/
+models/whisper/
+models/asr/
 shots/*
 clips/*
 chat_history.txt
+voice_server.log
 !logs/.gitkeep
 !bt_voice_cache/.gitkeep
 !shots/.gitkeep
 !clips/.gitkeep
+
+# Голосовые модели и данные eSpeak: крупные бинарники, приходят в архиве релиза
+models/piper/
+models/piper_legacy/
+espeak-ng-data/
+
+# Локальные артефакты и резервные копии исходников
+_legacy/
+*.bak
+intro_bt7274.mp4
+bt7274_noradio_test.wav
+samples/
+reports/
 
 # Сборка PyInstaller
 build/
@@ -31,6 +50,7 @@ dist/
 # Готовый exe публикуется отдельно в GitHub Releases
 BT-7274_Command.exe
 release/
+BT7274_Voice/
 
 # Системные и редакторские файлы
 Thumbs.db

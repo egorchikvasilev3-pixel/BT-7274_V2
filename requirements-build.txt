@@ -1,0 +1,10 @@
+# Зависимости для СБОРКИ exe и голосового сайдкара.
+# Нужны только разработчику: в поставку входит готовый BT-7274_Command.exe.
+#
+#   python -m pip install -r requirements.txt -r requirements-build.txt
+
+pyinstaller==6.22.3
+
+# Сайдкар BT7274_Voice: Piper-синтез и импорт piper_train для дообучения голоса.
+piper-tts==1.8.0
+onnxruntime==1.32.0
