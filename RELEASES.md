@@ -52,7 +52,17 @@ $git = "$env:LOCALAPPDATA\GitHubDesktop\app-3.6.11\resources\app\git\cmd\git.exe
 
 ## 4. Выпуск релиза
 
-Релиз `v2.0.3` опубликован: https://github.com/egorchikvasilev3-pixel/BT-7274_V2/releases/tag/v2.0.3
+Автоматически (рекомендуется) — одна команда создаёт тег, публикует релиз с текстом из `release\RELEASE_NOTES.md` и заливает архив с SHA256:
+
+```powershell
+python tools\pack_release.py            # archive + SHA256.txt
+python tools\publish_release.py --dry-run
+python tools\publish_release.py
+```
+
+Токен скрипт берёт из менеджера учётных данных Git (как при `push`) и не печатает его.
+
+Вручную через GitHub Desktop: `v2.0.3` опубликован так — https://github.com/egorchikvasilev3-pixel/BT-7274_V2/releases/tag/v2.0.3
 
 Для следующей версии (пример — `v2.1.0`):
 
