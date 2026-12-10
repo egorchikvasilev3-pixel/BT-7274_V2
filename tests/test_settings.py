@@ -56,6 +56,27 @@ class SettingsTest(unittest.TestCase):
             self.assertEqual(loaded["hotkey"], "f1")
             self.assertEqual(loaded["vad_silence"], "1.5")
 
+    def test_reads_file_with_bom(self):
+        """Блокнот сохраняет JSON с BOM — настройки не должны откатываться к дефолтам."""
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "data" / "settings.json"
+            path.parent.mkdir(parents=True, exist_ok=True)
+            payload = {"hotkey": "f7", "wake_word": "on", "festive_theme": "on"}
+            path.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8-sig")
+            loaded = preferences.load_settings(tmp)
+            self.assertEqual(loaded["hotkey"], "f7")
+            self.assertEqual(loaded["wake_word"], "on")
+            self.assertEqual(loaded["festive_theme"], "on")
+
+    def test_new_keys_are_persisted(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            preferences.save_settings(
+                {"wake_sensitivity": "quiet", "festive_theme": "off"}, tmp
+            )
+            loaded = preferences.load_settings(tmp)
+            self.assertEqual(loaded["wake_sensitivity"], "quiet")
+            self.assertEqual(loaded["festive_theme"], "off")
+
 
 if __name__ == "__main__":
     unittest.main()

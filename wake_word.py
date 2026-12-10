@@ -16,6 +16,7 @@ wake_word.py — активация голосом по позывному «Б�
 
 from __future__ import annotations
 
+import collections
 import logging
 import queue
 import re
@@ -29,11 +30,33 @@ LOG = logging.getLogger("bt7274")
 
 SAMPLE_RATE = 16000
 BLOCK_SIZE = 1024
-MIN_SPEECH_SECONDS = 0.35
-SILENCE_SECONDS = 0.35
+MIN_SPEECH_SECONDS = 0.30
+SILENCE_SECONDS = 0.45
 MAX_SEGMENT_SECONDS = 4.5
 MIN_SEGMENT_SECONDS = 0.3
 WAKE_COOLDOWN_SECONDS = 2.0
+
+# Шумовой пол считаем по 15-му перцентилю за последние ~3 секунды: одиночный
+# громкий кадр (кашель, дверь) не задирает порог, как это делало скользящее
+# среднее, после которого тихая речь перестала ловиться.
+NOISE_WINDOW_SECONDS = 3.0
+NOISE_PERCENTILE = 15
+ABS_MIN_RMS = 0.0035
+SPEECH_RATIO = 2.2
+
+# Чувствительность: множитель порога. «Тихая речь» — ниже порог, «шумно» — выше.
+SENSITIVITY_SCALES = {
+    "quiet": 0.65,
+    "normal": 1.0,
+    "noisy": 1.5,
+}
+DEFAULT_SENSITIVITY = "normal"
+
+# Целевой уровень сегмента перед распознаванием: GigaAM теряет тихую речь,
+# поэтому поднимаем её до -20 dBFS (не более чем на 18 дБ).
+AGC_TARGET_RMS = 0.1
+AGC_MAX_GAIN = 7.94  # +18 дБ
+AGC_MAX_PEAK = 0.98
 
 # Позывной и типичные варианты распознавания: «БТ», «бэ тэ», «би-ти», «бт 7274».
 WAKE_RE = re.compile(
@@ -43,6 +66,29 @@ WAKE_RE = re.compile(
     r"(?=$|[\s,.;:!?…—–-])",
     re.IGNORECASE,
 )
+
+
+def sensitivity_scale(value: Any) -> float:
+    """Множитель порога по настройке чувствительности."""
+    text = " ".join(str(value or "").split()).strip().lower()
+    return SENSITIVITY_SCALES.get(text, SENSITIVITY_SCALES[DEFAULT_SENSITIVITY])
+
+
+def normalize_for_asr(audio: np.ndarray) -> np.ndarray:
+    """Поднимает тихий сегмент до комфортного для ASR уровня, не клиппуя."""
+    samples = np.asarray(audio, dtype=np.float32).reshape(-1)
+    if samples.size == 0:
+        return samples
+    rms = float(np.sqrt(np.mean(np.square(samples)) + 1e-12))
+    if rms <= 0.0 or rms >= AGC_TARGET_RMS:
+        return samples
+    gain = min(AGC_TARGET_RMS / rms, AGC_MAX_GAIN)
+    peak = float(np.max(np.abs(samples)))
+    if peak > 1e-6:
+        gain = min(gain, AGC_MAX_PEAK / peak)
+    if gain <= 1.02:
+        return samples
+    return np.clip(samples * gain, -AGC_MAX_PEAK, AGC_MAX_PEAK).astype(np.float32)
 
 
 def match_wake(text: str) -> str | None:
@@ -73,11 +119,15 @@ class WakeWordListener:
         recognizer: Callable[[np.ndarray], str],
         device: int | None = None,
         on_status: Callable[[str], None] | None = None,
+        sensitivity: str = DEFAULT_SENSITIVITY,
     ) -> None:
         self._on_wake = on_wake
         self._recognize = recognizer
         self._device = device
         self._on_status = on_status
+        self._sensitivity = " ".join(str(sensitivity or "").split()).strip().lower()
+        if self._sensitivity not in SENSITIVITY_SCALES:
+            self._sensitivity = DEFAULT_SENSITIVITY
 
         self._lock = threading.RLock()
         self._running = False
@@ -90,11 +140,32 @@ class WakeWordListener:
 
         # Состояние сегментации (защищено _lock).
         self._noise_floor = 0.0
+        self._levels: collections.deque[float] = collections.deque(
+            maxlen=max(8, int(NOISE_WINDOW_SECONDS * SAMPLE_RATE / BLOCK_SIZE))
+        )
         self._speech_seconds = 0.0
         self._silence_seconds = 0.0
         self._buffer: list[np.ndarray] = []
         self._buffer_seconds = 0.0
         self._in_speech = False
+
+    def set_sensitivity(self, value: Any) -> None:
+        """Меняет чувствительность на лету (настройка в лаунчере)."""
+        text = " ".join(str(value or "").split()).strip().lower()
+        if text not in SENSITIVITY_SCALES:
+            text = DEFAULT_SENSITIVITY
+        with self._lock:
+            self._sensitivity = text
+
+    @property
+    def sensitivity(self) -> str:
+        with self._lock:
+            return self._sensitivity
+
+    def _threshold_locked(self) -> float:
+        """Порог речи: шумовой пол × коэффициент, с поправкой на чувствительность."""
+        floor = self._noise_floor if self._noise_floor > 0 else ABS_MIN_RMS / SPEECH_RATIO
+        return max(ABS_MIN_RMS, floor * SPEECH_RATIO) * sensitivity_scale(self._sensitivity)
 
     # ------------------------------------------------------------------ статус
     @property
@@ -198,15 +269,23 @@ class WakeWordListener:
         with self._lock:
             if self._paused or not self._running:
                 return
-            if self._noise_floor <= 0.0:
-                self._noise_floor = min(rms, 0.02) or 0.005
-            threshold = max(0.008, self._noise_floor * 3.0)
-            if rms < self._noise_floor:
-                self._noise_floor = 0.85 * self._noise_floor + 0.15 * rms
-            elif rms < self._noise_floor * 3.0:
-                self._noise_floor = 0.98 * self._noise_floor + 0.02 * rms
+            if not self._in_speech:
+                # Пол обновляем только вне речи: иначе фраза сама себя «утопит».
+                self._levels.append(rms)
+                if self._levels:
+                    self._noise_floor = max(
+                        1e-5, float(np.percentile(np.fromiter(self._levels, dtype=np.float32), NOISE_PERCENTILE))
+                    )
+            threshold = self._threshold_locked()
 
             if rms >= threshold:
+                if not self._in_speech:
+                    LOG.debug(
+                        "Wake word: речь (rms %.4f, порог %.4f, пол %.4f)",
+                        rms,
+                        threshold,
+                        self._noise_floor,
+                    )
                 self._speech_seconds += duration
                 self._silence_seconds = 0.0
                 self._in_speech = True
@@ -241,6 +320,9 @@ class WakeWordListener:
             return
         if time.monotonic() - self._last_wake < WAKE_COOLDOWN_SECONDS:
             return
+        # Тихий сегмент поднимаем до комфортного уровня: и позывной, и команда
+        # распознаются заметно устойчивее, если пилот говорит вполголоса.
+        audio = normalize_for_asr(audio)
         try:
             self._jobs.put_nowait(audio)
         except queue.Full:

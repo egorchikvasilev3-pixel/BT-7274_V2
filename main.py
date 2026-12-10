@@ -33,6 +33,7 @@ from urllib.parse import urlsplit
 
 import audio_devices
 import cache_maintenance
+import festive
 import preferences
 from version import __version__
 
@@ -5572,6 +5573,24 @@ class BT7274Controller(QObject):
                     QSystemTrayIcon.MessageIcon.Information,
                     3500,
                 )
+        self._festive_greeting()
+
+    def _festive_greeting(self) -> None:
+        """Поздравление голосом в новогоднем режиме (один раз за запуск)."""
+        try:
+            enabled = festive.active(
+                preferences.load_settings(BASE_DIR).get("festive_theme")
+            )
+        except Exception:
+            LOG.debug("Не удалось определить новогодний режим", exc_info=True)
+            return
+        if not enabled:
+            return
+        text = festive.greeting()
+        LOG.info("Новогодний режим: %s", text)
+        append_chat_history("БТ", text)
+        self._overlay.set_status(text)
+        self._speak_response(text, delay=False)
         if not self._asr.model_present():
             if OFFLINE_MODE:
                 if self._tray is not None:
@@ -5846,8 +5865,10 @@ class BT7274Controller(QObject):
         if wake_word is None:
             return
         try:
-            enabled = preferences.wake_enabled(
-                preferences.load_settings(BASE_DIR).get("wake_word")
+            settings = preferences.load_settings(BASE_DIR)
+            enabled = preferences.wake_enabled(settings.get("wake_word"))
+            sensitivity = preferences.normalize_wake_sensitivity(
+                settings.get("wake_sensitivity")
             )
         except Exception:
             LOG.exception("Не удалось прочитать настройку активации голосом")
@@ -5859,6 +5880,13 @@ class BT7274Controller(QObject):
                 LOG.info("Активация голосом выключена")
             return
         if self._wake is not None and not force:
+            # Чувствительность меняется без перезапуска слушателя.
+            if self._wake.sensitivity != sensitivity:
+                self._wake.set_sensitivity(sensitivity)
+                LOG.info(
+                    "Активация голосом: чувствительность %s",
+                    preferences.wake_sensitivity_label(sensitivity),
+                )
             return
         if self._wake is not None:
             self._wake.stop()
@@ -5866,6 +5894,7 @@ class BT7274Controller(QObject):
         listener = wake_word.WakeWordListener(
             on_wake=self._on_wake_word,
             recognizer=self._asr.transcribe,
+            sensitivity=sensitivity,
         )
         if not listener.start():
             LOG.warning("Активация голосом: не удалось открыть микрофон")

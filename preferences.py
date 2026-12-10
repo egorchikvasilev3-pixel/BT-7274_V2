@@ -31,7 +31,9 @@ DEFAULT_SETTINGS = {
     "hotkey": "f1",
     "vad_silence": "1.5",
     "wake_word": "off",
+    "wake_sensitivity": "normal",
     "reply_delay": "auto",
+    "festive_theme": "auto",
 }
 
 # Пауза перед озвучкой ответа: делает реакцию БТ естественнее.
@@ -54,6 +56,20 @@ REPLY_DELAY_RANGES: dict[str, tuple[float, float] | None] = {
 WAKE_OPTIONS = {
     "off": "Выключено (только клавиша)",
     "on": "Позывной «БТ»",
+}
+
+# Чувствительность слушателя: насколько тихую речь считать командой.
+WAKE_SENSITIVITY_OPTIONS = {
+    "quiet": "Высокая (говорю тихо)",
+    "normal": "Обычная",
+    "noisy": "Низкая (шумно вокруг)",
+}
+
+# Новогодняя тема: авто по датам (20 декабря — 14 января) или принудительно.
+FESTIVE_OPTIONS = {
+    "auto": "Авто по датам",
+    "on": "Включена",
+    "off": "Выключена",
 }
 
 # Авто-стоп записи по тишине: «off» — только отпускание клавиши.
@@ -471,6 +487,30 @@ def wake_label(value) -> str:
     return WAKE_OPTIONS[normalize_wake(value)]
 
 
+def normalize_wake_sensitivity(value) -> str:
+    """Приводит чувствительность активации голосом к поддерживаемому варианту."""
+    text = " ".join(str(value or "").split()).strip().lower()
+    return (
+        text
+        if text in WAKE_SENSITIVITY_OPTIONS
+        else DEFAULT_SETTINGS["wake_sensitivity"]
+    )
+
+
+def wake_sensitivity_label(value) -> str:
+    return WAKE_SENSITIVITY_OPTIONS[normalize_wake_sensitivity(value)]
+
+
+def normalize_festive(value) -> str:
+    """Приводит настройку новогодней темы к поддерживаемому варианту."""
+    text = " ".join(str(value or "").split()).strip().lower()
+    return text if text in FESTIVE_OPTIONS else DEFAULT_SETTINGS["festive_theme"]
+
+
+def festive_label(value) -> str:
+    return FESTIVE_OPTIONS[normalize_festive(value)]
+
+
 def normalize_reply_delay(value) -> str:
     """Приводит настройку паузы перед ответом к поддерживаемому варианту."""
     text = " ".join(str(value or "").split()).strip().lower().replace(",", ".")
@@ -490,7 +530,8 @@ def load_settings(base_dir=None) -> dict[str, str]:
     """Читает настройки и подставляет значения по умолчанию."""
     payload = {}
     try:
-        with _settings_path(base_dir).open("r", encoding="utf-8") as file:
+        # utf-8-sig: файл могли сохранить в Блокноте, который добавляет BOM.
+        with _settings_path(base_dir).open("r", encoding="utf-8-sig") as file:
             data = json.load(file)
         if isinstance(data, dict):
             payload = data
@@ -513,7 +554,11 @@ def load_settings(base_dir=None) -> dict[str, str]:
     settings["hotkey"] = normalize_hotkey(payload.get("hotkey"))
     settings["vad_silence"] = normalize_vad_silence(payload.get("vad_silence"))
     settings["wake_word"] = normalize_wake(payload.get("wake_word"))
+    settings["wake_sensitivity"] = normalize_wake_sensitivity(
+        payload.get("wake_sensitivity")
+    )
     settings["reply_delay"] = normalize_reply_delay(payload.get("reply_delay"))
+    settings["festive_theme"] = normalize_festive(payload.get("festive_theme"))
     return settings
 
 
@@ -535,7 +580,11 @@ def save_settings(settings, base_dir=None) -> Path:
     payload["hotkey"] = normalize_hotkey(values.get("hotkey"))
     payload["vad_silence"] = normalize_vad_silence(values.get("vad_silence"))
     payload["wake_word"] = normalize_wake(values.get("wake_word"))
+    payload["wake_sensitivity"] = normalize_wake_sensitivity(
+        values.get("wake_sensitivity")
+    )
     payload["reply_delay"] = normalize_reply_delay(values.get("reply_delay"))
+    payload["festive_theme"] = normalize_festive(values.get("festive_theme"))
 
     path = _settings_path(base_dir)
     path.parent.mkdir(parents=True, exist_ok=True)

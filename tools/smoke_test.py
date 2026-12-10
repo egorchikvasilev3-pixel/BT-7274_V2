@@ -1,4 +1,4 @@
-﻿"""tools/smoke_test.py — смоук-прогон подсистем без GUI.
+"""tools/smoke_test.py — смоук-прогон подсистем без GUI.
 
 Проверяет то, что не покрыто юнит-тестами: импорты всех модулей, запись и
 чтение настроек, ограничение кэша озвучки, отчёт диагностики, поиск модели
@@ -38,9 +38,13 @@ def step(name: str):
 
 @step("импорт версии")
 def _version():
+    import re
+
     import version
 
-    assert version.__version__ == "2.5.1", version.__version__
+    # Версию не фиксируем: проверяем формат и согласованность имени сборки.
+    assert re.fullmatch(r"\d+\.\d+\.\d+", version.__version__), version.__version__
+    assert version.__version__ in version.RELEASE_NAME, version.RELEASE_NAME
     return version.RELEASE_NAME
 
 

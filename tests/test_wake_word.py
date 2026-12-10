@@ -133,6 +133,80 @@ class WakeSettingsTest(unittest.TestCase):
         self.assertFalse(preferences.wake_enabled("off"))
         self.assertEqual(preferences.wake_label("on"), "Позывной «БТ»")
 
+    def test_sensitivity_normalization(self):
+        self.assertEqual(preferences.normalize_wake_sensitivity("QUIET"), "quiet")
+        self.assertEqual(preferences.normalize_wake_sensitivity("шумно"), "normal")
+        self.assertEqual(preferences.wake_sensitivity_label("noisy"), "Низкая (шумно вокруг)")
+
+
+class QuietSpeechTest(unittest.TestCase):
+    """Регрессия: тихая речь не ловилась из-за жёсткого порога 0.008."""
+
+    def _listener(self, sensitivity: str = "normal"):
+        self.wakes = []
+        listener = wake_word.WakeWordListener(
+            on_wake=lambda remainder, audio: self.wakes.append((remainder, audio)),
+            recognizer=lambda audio: "бт открой ютуб",
+            sensitivity=sensitivity,
+        )
+        listener._running = True
+        return listener
+
+    def _feed(self, listener, chunk: np.ndarray) -> None:
+        for start in range(0, chunk.size, 1024):
+            listener._handle_frame(chunk[start : start + 1024])
+
+    def test_quiet_speech_is_segmented(self):
+        listener = self._listener()
+        self._feed(listener, quiet(1.0))
+        self._feed(listener, speech(0.8, level=0.006))
+        self._feed(listener, quiet(0.6))
+        self.assertEqual(listener._jobs.qsize(), 1, "тихая речь не попала в сегмент")
+
+    def test_loud_transient_does_not_raise_floor(self):
+        listener = self._listener()
+        self._feed(listener, quiet(1.2))
+        before = listener._noise_floor
+        self._feed(listener, speech(0.07, level=0.5))
+        self._feed(listener, quiet(0.4))
+        self.assertLess(listener._noise_floor, before * 4, "громкий кадр задрал шумовой пол")
+        self.assertEqual(listener._jobs.qsize(), 0, "короткий хлопок не должен стать командой")
+
+    def test_sensitivity_changes_threshold(self):
+        quiet_listener = self._listener("normal")
+        self._feed(quiet_listener, quiet(1.0))
+        self._feed(quiet_listener, speech(0.8, level=0.004))
+        self._feed(quiet_listener, quiet(0.6))
+        self.assertEqual(quiet_listener._jobs.qsize(), 1)
+
+        noisy_listener = self._listener("noisy")
+        self._feed(noisy_listener, quiet(1.0))
+        self._feed(noisy_listener, speech(0.8, level=0.004))
+        self._feed(noisy_listener, quiet(0.6))
+        self.assertEqual(noisy_listener._jobs.qsize(), 0, "шумный режим должен игнорировать шёпот")
+
+    def test_set_sensitivity_on_the_fly(self):
+        listener = self._listener()
+        listener.set_sensitivity("quiet")
+        self.assertEqual(listener.sensitivity, "quiet")
+        listener.set_sensitivity("ерунда")
+        self.assertEqual(listener.sensitivity, wake_word.DEFAULT_SENSITIVITY)
+
+
+class NormalizeForAsrTest(unittest.TestCase):
+    def test_boosts_quiet_segment(self):
+        boosted = wake_word.normalize_for_asr(quiet(0.5, level=0.01))
+        rms = float(np.sqrt(np.mean(boosted**2)))
+        self.assertGreater(rms, 0.05)
+        self.assertLessEqual(float(np.abs(boosted).max()), wake_word.AGC_MAX_PEAK + 1e-6)
+
+    def test_does_not_touch_loud_segment(self):
+        loud = speech(0.5, level=0.2)
+        self.assertTrue(np.allclose(wake_word.normalize_for_asr(loud), loud))
+
+    def test_empty_segment(self):
+        self.assertEqual(wake_word.normalize_for_asr(np.zeros(0, dtype=np.float32)).size, 0)
+
 
 if __name__ == "__main__":
     unittest.main()

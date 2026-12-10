@@ -38,6 +38,7 @@ from config import (
     NEON_GREEN,
     WARN_AMBER,
 )
+from festive import BADGE_TEXT as FESTIVE_BADGE, GOLD as FESTIVE_GOLD, SUBTITLE_FESTIVE, DARK_ON_GOLD
 from core import format_mtime, list_screenshots, list_videos, open_with_default_app, read_chat_entries
 from widgets import (
     ActionCard,
@@ -91,9 +92,23 @@ class MenuScreen(QWidget):
             f"color: {MUTED_GREY}; background: transparent;"
             " font-family: Consolas; font-size: 7.5pt; font-weight: bold;"
         )
+        self._title_label = title
+        self._subtitle_label = subtitle
         title_box.addWidget(title)
         title_box.addWidget(subtitle)
         header.addLayout(title_box, 1)
+
+        # Праздничный значок: показывается только в новогоднем режиме.
+        self.festive_chip = QLabel("")
+        self.festive_chip.setVisible(False)
+        self.festive_chip.setStyleSheet(
+            f"color: {DARK_ON_GOLD}; background: {FESTIVE_GOLD};"
+            " border: 1px solid #ffe3a3; padding: 2px 8px;"
+            " font-family: Consolas; font-size: 7.5pt; font-weight: bold;"
+        )
+        header.addWidget(
+            self.festive_chip, 0, Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter
+        )
 
         self.clock_label = QLabel("--:--:--")
         self.clock_label.setStyleSheet(
@@ -295,6 +310,33 @@ class MenuScreen(QWidget):
     def _refresh_clock(self):
         self.clock_label.setText(datetime.now().strftime("%H:%M:%S"))
 
+    def set_festive(self, active: bool):
+        """Включает/выключает праздничное оформление главного экрана."""
+        self.festive_chip.setText(FESTIVE_BADGE if active else "")
+        self.festive_chip.setVisible(bool(active))
+        if active:
+            self._subtitle_label.setText(SUBTITLE_FESTIVE)
+            self._subtitle_label.setStyleSheet(
+                f"color: {FESTIVE_GOLD}; background: transparent;"
+                " font-family: Consolas; font-size: 7.5pt; font-weight: bold;"
+            )
+            self._title_label.setStyleSheet(
+                f"color: {FESTIVE_GOLD}; background: transparent;"
+                " font-family: Bahnschrift; font-size: 16pt; font-weight: 700;"
+            )
+            add_glow(self._title_label, FESTIVE_GOLD, 14)
+        else:
+            self._subtitle_label.setText("HUD MENU  •  ЛОКАЛЬНЫЙ НЕЙРОЛИНК")
+            self._subtitle_label.setStyleSheet(
+                f"color: {MUTED_GREY}; background: transparent;"
+                " font-family: Consolas; font-size: 7.5pt; font-weight: bold;"
+            )
+            self._title_label.setStyleSheet(
+                "color: #eafcff; background: transparent;"
+                " font-family: Bahnschrift; font-size: 16pt; font-weight: 700;"
+            )
+            add_glow(self._title_label, NEON_BLUE, 14)
+
     def _tick_animation(self):
         self._refresh_clock()
         self._pulse_phase = (self._pulse_phase + 1) % 20
@@ -436,7 +478,21 @@ class SettingsScreen(QWidget):
         self._mic_testing = False
         self._hotkey = preferences.DEFAULT_SETTINGS["hotkey"]
         self._capture_hotkey = False
-        root = QVBoxLayout(self)
+        # Настроек становится больше, поэтому содержимое прокручивается:
+        # иначе нижние строки упираются в кнопки на маленьком окне HUD.
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(0, 0, 0, 0)
+        outer.setSpacing(0)
+        scroll = QScrollArea(self)
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QFrame.Shape.NoFrame)
+        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        scroll.setStyleSheet("QScrollArea { background: transparent; border: none; }")
+        content = QWidget()
+        content.setStyleSheet("background: transparent;")
+        root = QVBoxLayout(content)
+        scroll.setWidget(content)
+        outer.addWidget(scroll, 1)
         root.setContentsMargins(18, 12, 18, 12)
         root.setSpacing(6)
 
@@ -478,7 +534,9 @@ class SettingsScreen(QWidget):
         self.hotkey_button = self._add_hotkey_field(root)
         self.vad_combo = self._add_field(root, "АВТО-СТОП")
         self.wake_combo = self._add_field(root, "АКТИВАЦИЯ ГОЛОСОМ")
+        self.wake_sensitivity_combo = self._add_field(root, "ЧУВСТВИТЕЛЬНОСТЬ")
         self.reply_combo = self._add_field(root, "ПАУЗА ОТВЕТА")
+        self.festive_combo = self._add_field(root, "НОВОГОДНЯЯ ТЕМА")
         root.addStretch(1)
 
         self.status = create_status_label(
@@ -671,9 +729,19 @@ class SettingsScreen(QWidget):
             settings.get("wake_word", "off"),
         )
         self._fill_combo(
+            self.wake_sensitivity_combo,
+            list(preferences.WAKE_SENSITIVITY_OPTIONS.items()),
+            settings.get("wake_sensitivity", "normal"),
+        )
+        self._fill_combo(
             self.reply_combo,
             list(preferences.REPLY_DELAY_OPTIONS.items()),
             settings.get("reply_delay", "auto"),
+        )
+        self._fill_combo(
+            self.festive_combo,
+            list(preferences.FESTIVE_OPTIONS.items()),
+            settings.get("festive_theme", "auto"),
         )
         current_microphone = settings.get("microphone", "auto")
         try:
@@ -714,7 +782,9 @@ class SettingsScreen(QWidget):
             "hotkey": self._hotkey,
             "vad_silence": self.vad_combo.currentData() or "1.5",
             "wake_word": self.wake_combo.currentData() or "off",
+            "wake_sensitivity": self.wake_sensitivity_combo.currentData() or "normal",
             "reply_delay": self.reply_combo.currentData() or "auto",
+            "festive_theme": self.festive_combo.currentData() or "auto",
         }
         try:
             preferences.save_settings(settings, self._base_dir)
@@ -732,7 +802,9 @@ class SettingsScreen(QWidget):
             f"РАЦИЯ: {preferences.hotkey_label(settings['hotkey'])} / "
             f"АВТО-СТОП: {preferences.vad_silence_label(settings['vad_silence'])} / "
             f"ГОЛОС: {preferences.wake_label(settings['wake_word'])} / "
-            f"ПАУЗА: {preferences.reply_delay_label(settings['reply_delay'])}"
+            f"СЛЫШИМОСТЬ: {preferences.wake_sensitivity_label(settings['wake_sensitivity'])} / "
+            f"ПАУЗА: {preferences.reply_delay_label(settings['reply_delay'])} / "
+            f"ТЕМА: {preferences.festive_label(settings['festive_theme'])}"
         )
         self._set_status(message, NEON_GREEN)
         self.saved.emit(message)

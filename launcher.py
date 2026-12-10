@@ -10,7 +10,7 @@ import sys
 import threading
 import time
 
-from PySide6.QtCore import QObject, QTimer, Signal
+from PySide6.QtCore import QObject, QPointF, Qt, QTimer, Signal
 from PySide6.QtGui import QBrush, QColor, QLinearGradient, QPainter, QPen
 from PySide6.QtWidgets import QApplication, QStackedWidget, QVBoxLayout, QWidget
 
@@ -44,6 +44,9 @@ from core import (
     resolve_python_gui,
     terminate_bt_by_lock,
 )
+import festive
+import preferences
+from snow_overlay import SnowOverlay
 from screens import (
     GalleryScreen,
     HistoryScreen,
@@ -177,8 +180,33 @@ class LauncherWindow(QWidget):
         )
         self._telemetry_thread.start()
         self.center_on_screen()
+
+        # Новогодняя тема: украшение HUD и снег поверх рабочего стола.
+        self._snow = SnowOverlay()
+        self._festive = False
+        QTimer.singleShot(300, self.apply_festive_theme)
+
         self._auto_start_done = False
         QTimer.singleShot(1200, self._auto_start_bt)
+
+    def apply_festive_theme(self):
+        """Пересчитывает праздничный режим по настройке и дате."""
+        try:
+            settings = preferences.load_settings(BASE_DIR)
+            active = festive.active(settings.get("festive_theme"))
+        except Exception:
+            active = festive.active()
+        self._festive = active
+        try:
+            self.menu.set_festive(active)
+        except Exception:
+            pass
+        if active:
+            self._snow.start()
+            self.menu.show_log("С новым годом, пилот. Праздничный режим включён.", festive.GOLD)
+        else:
+            self._snow.stop()
+        self.update()
 
     def connect_signals(self):
         """Связывает кнопки экранов с действиями лаунчера."""
@@ -234,7 +262,7 @@ class LauncherWindow(QWidget):
         sweep.setColorAt(1.0, QColor(77, 184, 255, 0))
         painter.fillRect(0, max(0, sweep_y - 60), self.width(), 120, QBrush(sweep))
 
-        corner_pen = QPen(QColor(NEON_BLUE))
+        corner_pen = QPen(QColor(festive.GOLD if self._festive else NEON_BLUE))
         corner_pen.setWidth(2)
         painter.setPen(corner_pen)
         margin, length = 8, 22
@@ -247,7 +275,33 @@ class LauncherWindow(QWidget):
         painter.drawLine(margin, h - margin, margin, h - margin - length)
         painter.drawLine(w - margin, h - margin, w - margin - length, h - margin)
         painter.drawLine(w - margin, h - margin, w - margin, h - margin - length)
+
+        if self._festive:
+            self._paint_garland(painter, w)
         painter.end()
+
+    def _paint_garland(self, painter, width):
+        """Гирлянда по верхней кромке HUD: тёплые огоньки с мягким свечением."""
+        colors = ("#ffcf6b", "#ff8f6b", "#ffe8b0", "#8fe3b0")
+        step = 26
+        baseline = 9
+        for index, x in enumerate(range(16, width - 16, step)):
+            sway = 2.2 * ((index + self._scan_phase // 12) % 4 - 1.5) / 1.5
+            y = baseline + sway
+            color = QColor(colors[index % len(colors)])
+            glow = QColor(color)
+            glow.setAlpha(48)
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(glow)
+            painter.drawEllipse(QPointF(x, y), 5.0, 5.0)
+            color.setAlpha(225)
+            painter.setBrush(color)
+            painter.drawEllipse(QPointF(x, y), 1.9, 1.9)
+        pen = QPen(QColor(255, 207, 107, 90))
+        pen.setWidth(1)
+        painter.setPen(pen)
+        painter.setBrush(Qt.BrushStyle.NoBrush)
+        painter.drawLine(12, baseline, width - 12, baseline)
 
     def is_bt_running(self):
         """БТ считается активным, если запущен из лаунчера или жив PID из lock-файла."""
@@ -293,8 +347,9 @@ class LauncherWindow(QWidget):
         self.menu.show_log("ДИАГНОСТИКА СИСТЕМ ЗАПУЩЕНА.", NEON_BLUE)
 
     def on_settings_saved(self, message):
-        """Показывает подтверждение сохранения на главном экране."""
+        """Показывает подтверждение сохранения и применяет тему без перезапуска."""
         self.menu.show_log(str(message), NEON_GREEN)
+        self.apply_festive_theme()
 
     def play_video(self, path):
         """Запускает видео стандартным плеером Windows; список остаётся внутри лаунчера."""
@@ -428,6 +483,10 @@ class LauncherWindow(QWidget):
         """Завершает БТ и весь лаунчер."""
         self._telemetry_stop.set()
         self.link_timer.stop()
+        try:
+            self._snow.stop()
+        except Exception:
+            pass
         self.shutdown_bt()
         QApplication.quit()
 
