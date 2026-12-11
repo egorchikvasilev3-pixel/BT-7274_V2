@@ -47,6 +47,10 @@ bt7274_noradio_test.wav
 samples/
 reports/
 
+# Локальные инструменты разработки
+tools/tesseract/
+tools/_tmp_*.py
+
 # Сборка PyInstaller
 build/
 dist/
