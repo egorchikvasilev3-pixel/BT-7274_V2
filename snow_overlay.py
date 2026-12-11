@@ -1,10 +1,13 @@
 """
-snow_overlay.py — прозрачный оверлей со снегом для новогодней темы.
+snow_overlay.py — снег как фон рабочего стола для новогодней темы.
 
-Окно без рамки, всегда поверх остальных, не перехватывает мышь и клавиатуру
-(`WindowTransparentForInput`), поэтому не мешает играм и работе. Снежинки
-рисуются на QPainter с таймером ~30 кадров/с; при сворачивании или остановке
-тема просто прячет окно и останавливает таймер, чтобы не жечь CPU.
+Окно прозрачное, без рамки, лежит ВНИЗУ z-порядка (`WindowStaysOnBottomHint`):
+снег виден только на свободном рабочем столе, а любые окна — браузер, проводник,
+HUD БТ, игра — рисуются поверх и снежинки им не мешают. Мышь и фокус проходят
+сквозь окно (`WindowTransparentForInput`).
+
+Снежинки рисуются на QPainter с таймером ~30 кадров/с, спрайты кэшируются;
+при выключении темы окно просто прячется и таймер останавливается.
 """
 
 from __future__ import annotations
@@ -36,13 +39,14 @@ class Snowflake:
 
 
 class SnowOverlay(QWidget):
-    """Слой снега поверх рабочего стола."""
+    """Снег как фон рабочего стола: ниже всех окон, но выше обоев."""
 
     def __init__(self, parent=None, count: int = FLAKES_DEFAULT) -> None:
         super().__init__(parent)
         self.setWindowFlags(
             Qt.WindowType.FramelessWindowHint
-            | Qt.WindowType.WindowStaysOnTopHint
+            # Внизу z-порядка: окна приложений и вкладки браузера перекрывают снег.
+            | Qt.WindowType.WindowStaysOnBottomHint
             | Qt.WindowType.Tool
             | Qt.WindowType.WindowTransparentForInput
             | Qt.WindowType.WindowDoesNotAcceptFocus
