@@ -6,13 +6,11 @@ from PySide6.QtCore import QPointF, QRectF, QSize, Qt, Signal
 from PySide6.QtGui import (
     QColor,
     QFont,
-    QLinearGradient,
     QPainter,
     QPainterPath,
     QPen,
     QPixmap,
     QPolygonF,
-    QRadialGradient,
 )
 from PySide6.QtWidgets import (
     QFrame,
@@ -24,7 +22,6 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from pathlib import Path
 
 from config import (
     ALERT_RED,
@@ -33,12 +30,7 @@ from config import (
     NEON_GREEN,
     THUMB_HEIGHT,
     THUMB_WIDTH,
-    BASE_DIR,
 )
-
-# Кэш готового рисунка колпака: перечитывать файл на каждую отрисовку незачем.
-_SANTA_HAT_CACHE: QPixmap | None = None
-
 
 def add_glow(widget, color=NEON_BLUE, radius=18):
     """Добавляет неоновое свечение к виджету."""
@@ -47,198 +39,6 @@ def add_glow(widget, color=NEON_BLUE, radius=18):
     glow.setColor(QColor(color))
     glow.setOffset(0, 0)
     widget.setGraphicsEffect(glow)
-
-
-def draw_santa_hat(
-    painter: QPainter,
-    width: float,
-    height: float,
-    *,
-    center_x_ratio: float = 0.62,
-    brim_y_ratio: float = 0.310,
-    hat_width_ratio: float = 0.23,
-    tilt_degrees: float = -13.0,
-) -> None:
-    """Рисует красный новогодний колпак поверх окуляра БТ.
-
-    Привязка к helmet.webp: окуляр стоит примерно на 62 % ширины, а верх его
-    корпуса — на 31 % высоты. Пропорции заданы в долях ширины картинки, поэтому
-    колпак «сидит» на окуляре при любом масштабе.
-    """
-    anchor_x = width * center_x_ratio
-    anchor_y = height * brim_y_ratio
-    scale = width * hat_width_ratio  # ширина тульи
-    if scale < 8:
-        return
-
-    painter.save()
-    painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
-    painter.translate(anchor_x, anchor_y)
-    painter.rotate(tilt_degrees)
-
-    # Тулья: высокая красная шапка с заломом и свисающим кончиком.
-    dome = QPainterPath()
-    dome.moveTo(-0.62 * scale, 0.02 * scale)
-    dome.cubicTo(
-        -0.66 * scale, -0.58 * scale,
-        -0.36 * scale, -1.02 * scale,
-        0.02 * scale, -0.98 * scale,
-    )
-    dome.cubicTo(
-        0.40 * scale, -0.94 * scale,
-        0.64 * scale, -0.74 * scale,
-        0.86 * scale, -0.62 * scale,
-    )
-    dome.cubicTo(
-        1.06 * scale, -0.52 * scale,
-        1.04 * scale, -0.24 * scale,
-        0.84 * scale, -0.16 * scale,
-    )
-    dome.cubicTo(
-        0.40 * scale, -0.02 * scale,
-        -0.18 * scale, 0.05 * scale,
-        -0.62 * scale, 0.02 * scale,
-    )
-    dome.closeSubpath()
-
-    red = QLinearGradient(QPointF(0, -1.0 * scale), QPointF(0, 0.05 * scale))
-    red.setColorAt(0.0, QColor("#f4574a"))
-    red.setColorAt(0.55, QColor("#d62d22"))
-    red.setColorAt(1.0, QColor("#a1140f"))
-    painter.setBrush(red)
-    painter.setPen(Qt.PenStyle.NoPen)
-    painter.drawPath(dome)
-
-    # Блик и складки рисуем только внутри тульи, чтобы не выйти за контур.
-    painter.save()
-    painter.setClipPath(dome)
-    highlight = QRadialGradient(
-        QPointF(-0.18 * scale, -0.72 * scale), 0.85 * scale
-    )
-    highlight.setColorAt(0.0, QColor(255, 255, 255, 110))
-    highlight.setColorAt(0.6, QColor(255, 255, 255, 26))
-    highlight.setColorAt(1.0, QColor(255, 255, 255, 0))
-    painter.setBrush(highlight)
-    painter.setPen(Qt.PenStyle.NoPen)
-    painter.drawEllipse(QPointF(-0.18 * scale, -0.72 * scale), 0.85 * scale, 0.85 * scale)
-
-    fold_pen = QPen(QColor(96, 8, 6, 90), max(1.0, scale * 0.05))
-    fold_pen.setCapStyle(Qt.PenCapStyle.RoundCap)
-    painter.setPen(fold_pen)
-    painter.setBrush(Qt.BrushStyle.NoBrush)
-    for offset in (-0.30, 0.02, 0.34):
-        fold = QPainterPath()
-        fold.moveTo(offset * scale, -0.95 * scale)
-        fold.cubicTo(
-            (offset - 0.10) * scale, -0.55 * scale,
-            (offset - 0.06) * scale, -0.20 * scale,
-            (offset + 0.02) * scale, 0.02 * scale,
-        )
-        painter.drawPath(fold)
-    painter.restore()
-
-    # Контур поверх заливки: колпак не сливается с тёмным шлемом.
-    outline_pen = QPen(QColor(112, 10, 7, 205), max(1.2, scale * 0.035))
-    outline_pen.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
-    painter.setPen(outline_pen)
-    painter.setBrush(Qt.BrushStyle.NoBrush)
-    painter.drawPath(dome)
-
-    # Помпон на кончике: несколько кружков дают «пух» вместо ровного шарика.
-    pom_x, pom_y, pom_r = 1.02 * scale, -0.36 * scale, 0.19 * scale
-    for offset_x, offset_y, factor in (
-        (-0.55, -0.10, 0.55),
-        (0.45, -0.15, 0.5),
-        (-0.10, 0.55, 0.5),
-        (0.25, 0.35, 0.45),
-    ):
-        puff_x = pom_x + offset_x * pom_r
-        puff_y = pom_y + offset_y * pom_r
-        puff_r = pom_r * factor
-        puff = QRadialGradient(
-            QPointF(puff_x - puff_r * 0.3, puff_y - puff_r * 0.35), puff_r * 1.5
-        )
-        puff.setColorAt(0.0, QColor("#ffffff"))
-        puff.setColorAt(0.65, QColor("#f0f6fc"))
-        puff.setColorAt(1.0, QColor(214, 226, 238, 90))
-        painter.setBrush(puff)
-        painter.setPen(Qt.PenStyle.NoPen)
-        painter.drawEllipse(QPointF(puff_x, puff_y), puff_r, puff_r)
-
-    pom = QRadialGradient(
-        QPointF(pom_x - pom_r * 0.3, pom_y - pom_r * 0.4), pom_r * 1.4
-    )
-    pom.setColorAt(0.0, QColor("#ffffff"))
-    pom.setColorAt(0.7, QColor("#eef4fb"))
-    pom.setColorAt(1.0, QColor("#bfcddb"))
-    painter.setBrush(pom)
-    painter.setPen(QPen(QColor(150, 165, 180, 140), max(1.0, scale * 0.012)))
-    painter.drawEllipse(QPointF(pom_x, pom_y), pom_r, pom_r)
-
-    # Белая опушка у основания.
-    brim = QRectF(-0.66 * scale, -0.09 * scale, 1.42 * scale, 0.21 * scale)
-    band = QLinearGradient(QPointF(0, brim.top()), QPointF(0, brim.bottom()))
-    band.setColorAt(0.0, QColor("#ffffff"))
-    band.setColorAt(0.45, QColor("#f2f7fc"))
-    band.setColorAt(1.0, QColor("#c9d6e4"))
-    painter.setBrush(band)
-    painter.setPen(QPen(QColor(150, 165, 180, 170), max(1.0, scale * 0.014)))
-    painter.drawRoundedRect(brim, brim.height() * 0.5, brim.height() * 0.5)
-
-    painter.restore()
-
-
-def add_santa_hat(pixmap: QPixmap) -> QPixmap:
-    """Возвращает копию картинки БТ с колпаком (новогодняя тема).
-
-    Если рядом лежит `assets/santa_hat.png` (или .webp) — используется этот
-    рисунок: так колпак можно заменить без правки кода. Векторный вариант
-    остаётся резервным, чтобы тема работала и без файла.
-    """
-    if pixmap.isNull():
-        return pixmap
-    result = QPixmap(pixmap.size())
-    result.fill(Qt.GlobalColor.transparent)
-    painter = QPainter(result)
-    painter.drawPixmap(0, 0, pixmap)
-
-    hat = _load_santa_hat_image()
-    if hat is not None:
-        target = pixmap.width() * 0.34
-        scaled = hat.scaledToWidth(
-            max(8, int(round(target))),
-            Qt.TransformationMode.SmoothTransformation,
-        )
-        painter.save()
-        painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
-        painter.translate(pixmap.width() * 0.60, pixmap.height() * 0.30)
-        painter.rotate(-8.0)
-        painter.drawPixmap(
-            int(-scaled.width() / 2),
-            int(-scaled.height() * 0.82),
-            scaled,
-        )
-        painter.restore()
-    else:
-        draw_santa_hat(painter, float(pixmap.width()), float(pixmap.height()))
-    painter.end()
-    return result
-
-
-def _load_santa_hat_image() -> QPixmap | None:
-    """Ищет готовый PNG/WebP колпака в assets (кэширует результат)."""
-    global _SANTA_HAT_CACHE
-    if _SANTA_HAT_CACHE is not None:
-        return _SANTA_HAT_CACHE or None
-    for name in ("santa_hat.png", "santa_hat.webp"):
-        path = Path(BASE_DIR) / "assets" / name
-        if path.is_file():
-            pixmap = QPixmap(str(path))
-            if not pixmap.isNull():
-                _SANTA_HAT_CACHE = pixmap
-                return pixmap
-    _SANTA_HAT_CACHE = QPixmap()  # пустая: файла нет, не ищем повторно
-    return None
 
 
 def create_button(text, height=46, object_name=None):

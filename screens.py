@@ -48,7 +48,6 @@ from widgets import (
     TelemetryBar,
     VideoRow,
     add_glow,
-    add_santa_hat,
     apply_status_style,
     create_back_button,
     create_button,
@@ -170,19 +169,18 @@ class MenuScreen(QWidget):
         helmet.setAlignment(Qt.AlignmentFlag.AlignCenter)
         helmet.setMinimumHeight(170)
         pixmap = QPixmap(HELMET_IMAGE)
-        self._helmet_label = helmet
-        self._helmet_base = None
         if pixmap.isNull():
             helmet.setText("[НЕТ ОБРАЗА ШЛЕМА]")
             helmet.setStyleSheet(f"color: {MUTED_GREY}; font-size: 8pt; background: transparent;")
         else:
-            self._helmet_base = pixmap.scaled(
-                280,
-                170,
-                Qt.AspectRatioMode.KeepAspectRatio,
-                Qt.TransformationMode.SmoothTransformation,
+            helmet.setPixmap(
+                pixmap.scaled(
+                    280,
+                    170,
+                    Qt.AspectRatioMode.KeepAspectRatio,
+                    Qt.TransformationMode.SmoothTransformation,
+                )
             )
-            helmet.setPixmap(self._helmet_base)
         add_glow(helmet, NEON_BLUE, 22)
         hero_layout.addWidget(helmet, 1)
 
@@ -316,11 +314,6 @@ class MenuScreen(QWidget):
         """Включает/выключает праздничное оформление главного экрана."""
         self.festive_chip.setText(FESTIVE_BADGE if active else "")
         self.festive_chip.setVisible(bool(active))
-        # Новогодний колпак на БТ: перекрашиваем картинку один раз.
-        base = getattr(self, "_helmet_base", None)
-        label = getattr(self, "_helmet_label", None)
-        if base is not None and label is not None:
-            label.setPixmap(add_santa_hat(base) if active else base)
         if active:
             self._subtitle_label.setText(SUBTITLE_FESTIVE)
             self._subtitle_label.setStyleSheet(
