@@ -6,11 +6,13 @@ from PySide6.QtCore import QPointF, QRectF, QSize, Qt, Signal
 from PySide6.QtGui import (
     QColor,
     QFont,
+    QLinearGradient,
     QPainter,
     QPainterPath,
     QPen,
     QPixmap,
     QPolygonF,
+    QRadialGradient,
 )
 from PySide6.QtWidgets import (
     QFrame,
@@ -39,6 +41,104 @@ def add_glow(widget, color=NEON_BLUE, radius=18):
     glow.setColor(QColor(color))
     glow.setOffset(0, 0)
     widget.setGraphicsEffect(glow)
+
+
+def draw_santa_hat(
+    painter: QPainter,
+    width: float,
+    height: float,
+    *,
+    center_x_ratio: float = 0.62,
+    brim_y_ratio: float = 0.315,
+    hat_width_ratio: float = 0.19,
+    tilt_degrees: float = -11.0,
+) -> None:
+    """Рисует красный новогодний колпак поверх окуляра БТ.
+
+    Привязка к helmet.webp: окуляр стоит примерно на 62 % ширины, а верх его
+    корпуса — на 31 % высоты. Пропорции заданы в долях ширины картинки, поэтому
+    колпак «сидит» на окуляре при любом масштабе.
+    """
+    anchor_x = width * center_x_ratio
+    anchor_y = height * brim_y_ratio
+    scale = width * hat_width_ratio  # ширина тульи
+    if scale < 8:
+        return
+
+    painter.save()
+    painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+    painter.translate(anchor_x, anchor_y)
+    painter.rotate(tilt_degrees)
+
+    # Тулья: высокая красная шапка с заломом и свисающим кончиком.
+    dome = QPainterPath()
+    dome.moveTo(-0.62 * scale, 0.02 * scale)
+    dome.cubicTo(
+        -0.66 * scale, -0.58 * scale,
+        -0.36 * scale, -1.02 * scale,
+        0.02 * scale, -0.98 * scale,
+    )
+    dome.cubicTo(
+        0.40 * scale, -0.94 * scale,
+        0.64 * scale, -0.74 * scale,
+        0.86 * scale, -0.62 * scale,
+    )
+    dome.cubicTo(
+        1.06 * scale, -0.52 * scale,
+        1.04 * scale, -0.24 * scale,
+        0.84 * scale, -0.16 * scale,
+    )
+    dome.cubicTo(
+        0.40 * scale, -0.02 * scale,
+        -0.18 * scale, 0.05 * scale,
+        -0.62 * scale, 0.02 * scale,
+    )
+    dome.closeSubpath()
+
+    red = QLinearGradient(QPointF(0, -1.0 * scale), QPointF(0, 0.05 * scale))
+    red.setColorAt(0.0, QColor("#f4574a"))
+    red.setColorAt(0.55, QColor("#d62d22"))
+    red.setColorAt(1.0, QColor("#a1140f"))
+    painter.setBrush(red)
+    painter.setPen(QPen(QColor(120, 12, 8, 200), max(1.0, scale * 0.02)))
+    painter.drawPath(dome)
+
+    # Помпон на кончике.
+    pom_x, pom_y, pom_r = 1.02 * scale, -0.36 * scale, 0.17 * scale
+    pom = QRadialGradient(
+        QPointF(pom_x - pom_r * 0.3, pom_y - pom_r * 0.4), pom_r * 1.4
+    )
+    pom.setColorAt(0.0, QColor("#ffffff"))
+    pom.setColorAt(0.7, QColor("#eef4fb"))
+    pom.setColorAt(1.0, QColor("#bfcddb"))
+    painter.setBrush(pom)
+    painter.setPen(QPen(QColor(150, 165, 180, 140), max(1.0, scale * 0.012)))
+    painter.drawEllipse(QPointF(pom_x, pom_y), pom_r, pom_r)
+
+    # Белая опушка у основания.
+    brim = QRectF(-0.66 * scale, -0.09 * scale, 1.42 * scale, 0.21 * scale)
+    band = QLinearGradient(QPointF(0, brim.top()), QPointF(0, brim.bottom()))
+    band.setColorAt(0.0, QColor("#ffffff"))
+    band.setColorAt(0.45, QColor("#f2f7fc"))
+    band.setColorAt(1.0, QColor("#c9d6e4"))
+    painter.setBrush(band)
+    painter.setPen(QPen(QColor(150, 165, 180, 170), max(1.0, scale * 0.014)))
+    painter.drawRoundedRect(brim, brim.height() * 0.5, brim.height() * 0.5)
+
+    painter.restore()
+
+
+def add_santa_hat(pixmap: QPixmap) -> QPixmap:
+    """Возвращает копию картинки БТ с колпаком (новогодняя тема)."""
+    if pixmap.isNull():
+        return pixmap
+    result = QPixmap(pixmap.size())
+    result.fill(Qt.GlobalColor.transparent)
+    painter = QPainter(result)
+    painter.drawPixmap(0, 0, pixmap)
+    draw_santa_hat(painter, float(pixmap.width()), float(pixmap.height()))
+    painter.end()
+    return result
 
 
 def create_button(text, height=46, object_name=None):

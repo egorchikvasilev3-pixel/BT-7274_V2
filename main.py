@@ -38,6 +38,11 @@ import preferences
 from version import __version__
 
 try:
+    from widgets import add_santa_hat
+except Exception:  # noqa: BLE001 - оформление не должно ломать запуск
+    add_santa_hat = None
+
+try:
     import asr_sherpa
 except Exception:  # noqa: BLE001 - быстрый ASR опционален
     asr_sherpa = None
@@ -4155,12 +4160,16 @@ class HelmetWidget(QWidget):
         self._base = QPixmap()
         loaded = QPixmap(str(HELMET_PATH))
         if not loaded.isNull():
-            self._base = loaded.scaled(
+            self._base_raw = loaded.scaled(
                 OVERLAY_CARD_WIDTH,
                 OVERLAY_CARD_HEIGHT,
                 Qt.AspectRatioMode.KeepAspectRatio,
                 Qt.TransformationMode.SmoothTransformation,
             )
+            self._base = self._base_raw
+        else:
+            self._base_raw = QPixmap()
+        self._festive = False
         self._scanlines = self._build_scanlines()
         self._noise_tiles = self._build_noise_tiles()
         self._glitch = False
@@ -4178,8 +4187,7 @@ class HelmetWidget(QWidget):
         self._next_slice_at = 0.0
         self._frame = 0
         self._target_opacity = 1.0
-        # Equalizer / CRT appearance
-        self._eq_mode = "idle"  # idle | speaking (только голос БТ)
+        # Equalizer / CRT appearance        self._eq_mode = "idle"  # idle | speaking (только голос БТ)
         self._eq_level = 0.0
         self._eq_level_target = 0.0
         self._eq_bars = [0.08] * 13
@@ -4202,6 +4210,17 @@ class HelmetWidget(QWidget):
     def hideEvent(self, event: Any) -> None:
         super().hideEvent(event)
         self._timer.stop()
+
+    def set_festive(self, active: bool) -> None:
+        """Надевает/снимает новогодний колпак на БТ в оверлее."""
+        active = bool(active)
+        if active == self._festive:
+            return
+        self._festive = active
+        if self._base_raw.isNull() or add_santa_hat is None:
+            return
+        self._base = add_santa_hat(self._base_raw) if active else self._base_raw
+        self.update()
 
     @staticmethod
     def _build_scanlines() -> QPixmap:
@@ -4967,6 +4986,10 @@ class GlitchOverlay(QWidget):
         self._helmet.start_wave(0.8, 4.0)
         self._present()
 
+    def set_helmet_festive(self, active: bool) -> None:
+        """Передаёт праздничный вид шлема в оверлей."""
+        self._helmet.set_festive(active)
+
     def set_status(self, text: str) -> None:
         self._subtitle.set_text(text)
         upper = (text or "").upper()
@@ -5575,16 +5598,27 @@ class BT7274Controller(QObject):
                 )
         self._festive_greeting()
 
-    def _festive_greeting(self) -> None:
-        """Поздравление голосом в новогоднем режиме (один раз за запуск)."""
+    def _festive_enabled(self) -> bool:
+        """Включён ли новогодний режим (настройка + дата)."""
         try:
-            enabled = festive.active(
+            return festive.active(
                 preferences.load_settings(BASE_DIR).get("festive_theme")
             )
         except Exception:
             LOG.debug("Не удалось определить новогодний режим", exc_info=True)
-            return
-        if not enabled:
+            return False
+
+    def _apply_festive_look(self) -> None:
+        """Надевает колпак на БТ, когда включена новогодняя тема."""
+        try:
+            self._overlay.set_helmet_festive(self._festive_enabled())
+        except Exception:
+            LOG.debug("Не удалось применить праздничное оформление", exc_info=True)
+
+    def _festive_greeting(self) -> None:
+        """Поздравление голосом в новогоднем режиме (один раз за запуск)."""
+        self._apply_festive_look()
+        if not self._festive_enabled():
             return
         text = festive.greeting()
         LOG.info("Новогодний режим: %s", text)
@@ -5839,6 +5873,7 @@ class BT7274Controller(QObject):
         if first_run:
             return False
         self._apply_wake_settings()
+        self._apply_festive_look()
         settings = preferences.load_settings(BASE_DIR)
         hotkey = preferences.normalize_hotkey(settings.get("hotkey"))
         if hotkey == self._hotkey_name:

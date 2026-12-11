@@ -16,6 +16,7 @@ data/settings.json.tmp
 # Сгенерированные данные
 logs/*.log*
 logs/*.out
+logs/*.png
 bt_voice_cache/*
 voice_cache/
 models/whisper/
