@@ -33,6 +33,7 @@ DEFAULT_SETTINGS = {
     "wake_word": "off",
     "wake_sensitivity": "normal",
     "reply_delay": "auto",
+    "subtitles": "off",
     "festive_theme": "auto",
 }
 
@@ -63,6 +64,12 @@ WAKE_SENSITIVITY_OPTIONS = {
     "quiet": "Высокая (говорю тихо)",
     "normal": "Обычная",
     "noisy": "Низкая (шумно вокруг)",
+}
+
+# Живые субтитры системного звука (WASAPI loopback / Стерео микшер).
+SUBTITLE_OPTIONS = {
+    "off": "Выключены",
+    "on": "Слушать системный звук",
 }
 
 # Новогодняя тема: авто по датам (20 декабря — 14 января) или принудительно.
@@ -501,6 +508,20 @@ def wake_sensitivity_label(value) -> str:
     return WAKE_SENSITIVITY_OPTIONS[normalize_wake_sensitivity(value)]
 
 
+def normalize_subtitles(value) -> str:
+    """Приводит настройку субтитров к поддерживаемому варианту."""
+    text = " ".join(str(value or "").split()).strip().lower()
+    return text if text in SUBTITLE_OPTIONS else DEFAULT_SETTINGS["subtitles"]
+
+
+def subtitles_enabled(value) -> bool:
+    return normalize_subtitles(value) == "on"
+
+
+def subtitles_label(value) -> str:
+    return SUBTITLE_OPTIONS[normalize_subtitles(value)]
+
+
 def normalize_festive(value) -> str:
     """Приводит настройку новогодней темы к поддерживаемому варианту."""
     text = " ".join(str(value or "").split()).strip().lower()
@@ -558,6 +579,7 @@ def load_settings(base_dir=None) -> dict[str, str]:
         payload.get("wake_sensitivity")
     )
     settings["reply_delay"] = normalize_reply_delay(payload.get("reply_delay"))
+    settings["subtitles"] = normalize_subtitles(payload.get("subtitles"))
     settings["festive_theme"] = normalize_festive(payload.get("festive_theme"))
     return settings
 
@@ -584,6 +606,7 @@ def save_settings(settings, base_dir=None) -> Path:
         values.get("wake_sensitivity")
     )
     payload["reply_delay"] = normalize_reply_delay(values.get("reply_delay"))
+    payload["subtitles"] = normalize_subtitles(values.get("subtitles"))
     payload["festive_theme"] = normalize_festive(values.get("festive_theme"))
 
     path = _settings_path(base_dir)

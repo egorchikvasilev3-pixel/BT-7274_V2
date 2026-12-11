@@ -47,6 +47,13 @@ try:
 except Exception:  # noqa: BLE001 - активация голосом опциональна
     wake_word = None
 
+try:
+    import subtitle_overlay
+    import subtitles
+except Exception:  # noqa: BLE001 - субтитры опциональны
+    subtitle_overlay = None
+    subtitles = None
+
 if getattr(sys, "frozen", False):
     BASE_DIR = Path(sys.executable).resolve().parent
 else:
@@ -4142,6 +4149,8 @@ class BTSignals(QObject):
     action_done = Signal(str, str)
     timer_requested = Signal(int, str, str)
     voice_level = Signal(float, str)
+    # Текст субтитров приходит из потока распознавания — только через сигнал.
+    subtitle_text = Signal(str, bool)
 
 
 class HelmetWidget(QWidget):
@@ -5479,6 +5488,9 @@ class BT7274Controller(QObject):
         self._signals = BTSignals(self)
         self._overlay = GlitchOverlay()
         self._overlay.prewarm()
+        # Живые субтитры системного звука: сервис и плашка создаются по требованию.
+        self._subtitles_service: Any = None
+        self._subtitles_overlay: Any = None
         self._recorder = AudioRecorder()
         self._asr = AsrEngine()
         self._brain = OllamaBrain()
@@ -5527,6 +5539,7 @@ class BT7274Controller(QObject):
         self._signals.action_done.connect(self._on_action_done)
         self._signals.timer_requested.connect(self._on_timer_requested)
         self._signals.voice_level.connect(self._on_voice_level)
+        self._signals.subtitle_text.connect(self._on_subtitle_text)
         self._voice.level_callback = (
             lambda level, mode: self._signals.voice_level.emit(level, mode)
         )
@@ -5544,6 +5557,8 @@ class BT7274Controller(QObject):
         append_chat_history("СИСТЕМА", "Нейролинк БТ-7274 активирован.")
         self._refresh_hotkey_texts()
         self._apply_wake_settings(force=True)
+        # Запуск захвата звука откладываем, чтобы окно успело появиться.
+        QTimer.singleShot(1500, self._apply_subtitles_setting)
         LOG.info(
             "Самопроверка: локальный голос=%s, распознавание=%s, голос=%s, офлайн=%s, рация=%s",
             "найден" if LOCAL_TTS_ENABLED and LocalVoiceClient._find_launcher() else "нет",
@@ -5771,10 +5786,17 @@ class BT7274Controller(QObject):
                     suppress=False,
                 )
             )
+            self._hotkey_removers.append(
+                keyboard.add_hotkey(
+                    "ctrl+alt+s",
+                    self._toggle_subtitles_guarded,
+                    suppress=False,
+                )
+            )
             self._refresh_hotkey_texts()
             hotkey_label = preferences.hotkey_label(self._hotkey_name)
             LOG.info(
-                "Глобальные клавиши установлены: %s, Ctrl+Alt+Space, Ctrl+Shift+Q",
+                "Глобальные клавиши установлены: %s, Ctrl+Alt+Space, Ctrl+Alt+S, Ctrl+Shift+Q",
                 hotkey_label,
             )
         except Exception:
@@ -5842,6 +5864,7 @@ class BT7274Controller(QObject):
         if first_run:
             return False
         self._apply_wake_settings()
+        self._apply_subtitles_setting()
         settings = preferences.load_settings(BASE_DIR)
         hotkey = preferences.normalize_hotkey(settings.get("hotkey"))
         if hotkey == self._hotkey_name:
@@ -5928,6 +5951,92 @@ class BT7274Controller(QObject):
     def _resume_wake(self) -> None:
         if self._wake is not None and self._state == AgentState.IDLE:
             self._wake.resume()
+
+    # ------------------------------------------------------------ субтитры
+    def _notify(self, title: str, message: str, warning: bool = False) -> None:
+        """Короткое уведомление в трее: журнал + всплывашка, если трей есть."""
+        LOG.info("%s: %s", title, message)
+        if self._tray is None:
+            return
+        icon = (
+            QSystemTrayIcon.MessageIcon.Warning
+            if warning
+            else QSystemTrayIcon.MessageIcon.Information
+        )
+        self._tray.showMessage(title, message, icon, 6000)
+
+    def _toggle_subtitles_guarded(self) -> None:
+        """Горячая клавиша приходит из чужого потока — переключаем в GUI-потоке."""
+        if self._closing:
+            return
+        QTimer.singleShot(0, self._toggle_subtitles)
+
+    def _toggle_subtitles(self) -> None:
+        if self._closing:
+            return
+        if self._subtitles_service is not None:
+            self._stop_subtitles()
+        else:
+            self._start_subtitles()
+
+    def _start_subtitles(self) -> bool:
+        """Включает живые субтитры системного звука."""
+        if subtitles is None or subtitle_overlay is None:
+            LOG.warning("Субтитры: модули недоступны")
+            self._notify("БТ-7274: субтитры", "Модуль субтитров не загрузился.")
+            return False
+        if self._subtitles_overlay is None:
+            self._subtitles_overlay = subtitle_overlay.SubtitleOverlay()
+        service = subtitles.SubtitleService(
+            lambda text, final: self._signals.subtitle_text.emit(text, final)
+        )
+        if not service.start():
+            reason = service.last_error or "системный звук недоступен"
+            LOG.warning("Субтитры не запустились: %s", reason)
+            self._notify(
+                "БТ-7274: субтитры",
+                f"Не удалось слушать системный звук: {reason}",
+            )
+            return False
+        self._subtitles_service = service
+        backend = service.info.backend if service.info else "?"
+        device = service.info.device if service.info else "?"
+        LOG.info("Субтитры включены: %s — %s", backend, device)
+        self._notify(
+            "БТ-7274: субтитры",
+            "Слушаю системный звук. Выключить — Ctrl+Alt+S.",
+        )
+        return True
+
+    def _stop_subtitles(self) -> None:
+        service = self._subtitles_service
+        self._subtitles_service = None
+        if service is not None:
+            service.stop()
+        if self._subtitles_overlay is not None:
+            self._subtitles_overlay.clear()
+        LOG.info("Субтитры выключены")
+
+    def _on_subtitle_text(self, text: str, final: bool) -> None:
+        overlay = self._subtitles_overlay
+        if overlay is not None:
+            overlay.set_text(text, final)
+
+    def _apply_subtitles_setting(self) -> None:
+        """Приводит состояние субтитров к настройке (вкл/выкл)."""
+        if subtitles is None:
+            return
+        try:
+            enabled = preferences.subtitles_enabled(
+                preferences.load_settings(BASE_DIR).get("subtitles")
+            )
+        except Exception:
+            LOG.debug("Не удалось прочитать настройку субтитров", exc_info=True)
+            return
+        if enabled and self._subtitles_service is None:
+            self._start_subtitles()
+        elif not enabled and self._subtitles_service is not None:
+            self._stop_subtitles()
 
     def _on_wake_word(self, remainder: str, audio: np.ndarray | None) -> None:
         """Позывной найден: сигнал и либо готовая фраза, либо открытый канал."""
@@ -6884,6 +6993,17 @@ class BT7274Controller(QObject):
             self._visual_recording = False
         self._record_timeout.stop()
         self._vad_timer.stop()
+        if self._subtitles_service is not None:
+            try:
+                self._stop_subtitles()
+            except Exception:
+                LOG.debug("Не удалось остановить субтитры", exc_info=True)
+        if self._subtitles_overlay is not None:
+            try:
+                self._subtitles_overlay.close()
+                self._subtitles_overlay = None
+            except Exception:
+                LOG.debug("Не удалось закрыть плашку субтитров", exc_info=True)
         if self._wake is not None:
             try:
                 self._wake.stop()
