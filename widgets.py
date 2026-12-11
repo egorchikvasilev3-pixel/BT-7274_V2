@@ -1,4 +1,4 @@
-"""
+﻿"""
 widgets.py — общие элементы интерфейса: неоновые надписи, кнопки, карточки превью и видео.
 """
 
@@ -24,6 +24,8 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from pathlib import Path
+
 from config import (
     ALERT_RED,
     MUTED_GREY,
@@ -31,7 +33,11 @@ from config import (
     NEON_GREEN,
     THUMB_HEIGHT,
     THUMB_WIDTH,
+    BASE_DIR,
 )
+
+# Кэш готового рисунка колпака: перечитывать файл на каждую отрисовку незачем.
+_SANTA_HAT_CACHE: QPixmap | None = None
 
 
 def add_glow(widget, color=NEON_BLUE, radius=18):
@@ -129,16 +135,56 @@ def draw_santa_hat(
 
 
 def add_santa_hat(pixmap: QPixmap) -> QPixmap:
-    """Возвращает копию картинки БТ с колпаком (новогодняя тема)."""
+    """Возвращает копию картинки БТ с колпаком (новогодняя тема).
+
+    Если рядом лежит `assets/santa_hat.png` (или .webp) — используется этот
+    рисунок: так колпак можно заменить без правки кода. Векторный вариант
+    остаётся резервным, чтобы тема работала и без файла.
+    """
     if pixmap.isNull():
         return pixmap
     result = QPixmap(pixmap.size())
     result.fill(Qt.GlobalColor.transparent)
     painter = QPainter(result)
     painter.drawPixmap(0, 0, pixmap)
-    draw_santa_hat(painter, float(pixmap.width()), float(pixmap.height()))
+
+    hat = _load_santa_hat_image()
+    if hat is not None:
+        target = pixmap.width() * 0.34
+        scaled = hat.scaledToWidth(
+            max(8, int(round(target))),
+            Qt.TransformationMode.SmoothTransformation,
+        )
+        painter.save()
+        painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
+        painter.translate(pixmap.width() * 0.60, pixmap.height() * 0.30)
+        painter.rotate(-8.0)
+        painter.drawPixmap(
+            int(-scaled.width() / 2),
+            int(-scaled.height() * 0.82),
+            scaled,
+        )
+        painter.restore()
+    else:
+        draw_santa_hat(painter, float(pixmap.width()), float(pixmap.height()))
     painter.end()
     return result
+
+
+def _load_santa_hat_image() -> QPixmap | None:
+    """Ищет готовый PNG/WebP колпака в assets (кэширует результат)."""
+    global _SANTA_HAT_CACHE
+    if _SANTA_HAT_CACHE is not None:
+        return _SANTA_HAT_CACHE or None
+    for name in ("santa_hat.png", "santa_hat.webp"):
+        path = Path(BASE_DIR) / "assets" / name
+        if path.is_file():
+            pixmap = QPixmap(str(path))
+            if not pixmap.isNull():
+                _SANTA_HAT_CACHE = pixmap
+                return pixmap
+    _SANTA_HAT_CACHE = QPixmap()  # пустая: файла нет, не ищем повторно
+    return None
 
 
 def create_button(text, height=46, object_name=None):
