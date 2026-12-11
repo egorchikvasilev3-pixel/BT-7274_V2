@@ -261,6 +261,25 @@ python -m PyInstaller --noconfirm --clean --onefile --name BT7274_Voice `
 
 Данные `espeak-ng-data` берутся из пакета `piper-tts` (`piper\espeak-ng-data`); скопируйте их в корень проекта или укажите путь переменной `BT7274_ESPEAK_DATA`.
 
+### Видео для соцсетей (интро и аутро)
+
+Ролики рисуются программно, без монтажки:
+
+```powershell
+python generate_intro.py            # intro_bt7274.mp4 — 1080x1920, 60 fps, 2.8 c
+python generate_outro.py --voice    # outro_bt7274.mp4 — 1080x1920, 60 fps, 6.4 c
+python generate_outro.py --preview  # только стоп-кадры в outro_preview\
+```
+
+Аутро показывает Discord-канал и GitHub с QR-кодами (сканируются с телефона), призыв «ПОДПИШИСЬ» и версию сборки. Ссылки меняются флагами:
+
+```powershell
+python generate_outro.py --discord discord.gg/xxxx --discord-name "МОЙ КАНАЛ" `
+  --github github.com/user/repo --github-name REPO
+```
+
+Голосовая фраза «Присоединяйся, пилот. Все ссылки в описании» синтезируется тем же Piper, что и голос БТ (`--voice`); без неё ролик собирается молча (`--no-audio`).
+
 ### Проверка сборки
 
 ```powershell

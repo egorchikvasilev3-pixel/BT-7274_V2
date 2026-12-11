@@ -1,4 +1,4 @@
-# Python
+﻿# Python
 __pycache__/
 *.py[cod]
 *.pyd
@@ -38,6 +38,10 @@ espeak-ng-data/
 _legacy/
 *.bak
 intro_bt7274.mp4
+outro_bt7274.mp4
+outro_voice.wav
+intro_preview/
+outro_preview/
 bt7274_noradio_test.wav
 samples/
 reports/
