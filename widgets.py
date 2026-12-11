@@ -55,9 +55,9 @@ def draw_santa_hat(
     height: float,
     *,
     center_x_ratio: float = 0.62,
-    brim_y_ratio: float = 0.315,
-    hat_width_ratio: float = 0.19,
-    tilt_degrees: float = -11.0,
+    brim_y_ratio: float = 0.310,
+    hat_width_ratio: float = 0.23,
+    tilt_degrees: float = -13.0,
 ) -> None:
     """Рисует красный новогодний колпак поверх окуляра БТ.
 
@@ -106,11 +106,65 @@ def draw_santa_hat(
     red.setColorAt(0.55, QColor("#d62d22"))
     red.setColorAt(1.0, QColor("#a1140f"))
     painter.setBrush(red)
-    painter.setPen(QPen(QColor(120, 12, 8, 200), max(1.0, scale * 0.02)))
+    painter.setPen(Qt.PenStyle.NoPen)
     painter.drawPath(dome)
 
-    # Помпон на кончике.
-    pom_x, pom_y, pom_r = 1.02 * scale, -0.36 * scale, 0.17 * scale
+    # Блик и складки рисуем только внутри тульи, чтобы не выйти за контур.
+    painter.save()
+    painter.setClipPath(dome)
+    highlight = QRadialGradient(
+        QPointF(-0.18 * scale, -0.72 * scale), 0.85 * scale
+    )
+    highlight.setColorAt(0.0, QColor(255, 255, 255, 110))
+    highlight.setColorAt(0.6, QColor(255, 255, 255, 26))
+    highlight.setColorAt(1.0, QColor(255, 255, 255, 0))
+    painter.setBrush(highlight)
+    painter.setPen(Qt.PenStyle.NoPen)
+    painter.drawEllipse(QPointF(-0.18 * scale, -0.72 * scale), 0.85 * scale, 0.85 * scale)
+
+    fold_pen = QPen(QColor(96, 8, 6, 90), max(1.0, scale * 0.05))
+    fold_pen.setCapStyle(Qt.PenCapStyle.RoundCap)
+    painter.setPen(fold_pen)
+    painter.setBrush(Qt.BrushStyle.NoBrush)
+    for offset in (-0.30, 0.02, 0.34):
+        fold = QPainterPath()
+        fold.moveTo(offset * scale, -0.95 * scale)
+        fold.cubicTo(
+            (offset - 0.10) * scale, -0.55 * scale,
+            (offset - 0.06) * scale, -0.20 * scale,
+            (offset + 0.02) * scale, 0.02 * scale,
+        )
+        painter.drawPath(fold)
+    painter.restore()
+
+    # Контур поверх заливки: колпак не сливается с тёмным шлемом.
+    outline_pen = QPen(QColor(112, 10, 7, 205), max(1.2, scale * 0.035))
+    outline_pen.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
+    painter.setPen(outline_pen)
+    painter.setBrush(Qt.BrushStyle.NoBrush)
+    painter.drawPath(dome)
+
+    # Помпон на кончике: несколько кружков дают «пух» вместо ровного шарика.
+    pom_x, pom_y, pom_r = 1.02 * scale, -0.36 * scale, 0.19 * scale
+    for offset_x, offset_y, factor in (
+        (-0.55, -0.10, 0.55),
+        (0.45, -0.15, 0.5),
+        (-0.10, 0.55, 0.5),
+        (0.25, 0.35, 0.45),
+    ):
+        puff_x = pom_x + offset_x * pom_r
+        puff_y = pom_y + offset_y * pom_r
+        puff_r = pom_r * factor
+        puff = QRadialGradient(
+            QPointF(puff_x - puff_r * 0.3, puff_y - puff_r * 0.35), puff_r * 1.5
+        )
+        puff.setColorAt(0.0, QColor("#ffffff"))
+        puff.setColorAt(0.65, QColor("#f0f6fc"))
+        puff.setColorAt(1.0, QColor(214, 226, 238, 90))
+        painter.setBrush(puff)
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.drawEllipse(QPointF(puff_x, puff_y), puff_r, puff_r)
+
     pom = QRadialGradient(
         QPointF(pom_x - pom_r * 0.3, pom_y - pom_r * 0.4), pom_r * 1.4
     )
