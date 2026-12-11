@@ -4187,7 +4187,8 @@ class HelmetWidget(QWidget):
         self._next_slice_at = 0.0
         self._frame = 0
         self._target_opacity = 1.0
-        # Equalizer / CRT appearance        self._eq_mode = "idle"  # idle | speaking (только голос БТ)
+        # Equalizer / CRT appearance
+        self._eq_mode = "idle"  # idle | speaking (только голос БТ)
         self._eq_level = 0.0
         self._eq_level_target = 0.0
         self._eq_bars = [0.08] * 13
