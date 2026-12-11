@@ -8,7 +8,7 @@ version.py — единственный источник версии прило
 
 from __future__ import annotations
 
-__version__ = "2.6.1"
+__version__ = "2.6.0"
 
 # Человекочитаемое имя сборки для журнала и окна «О программе».
 RELEASE_NAME = f"BT-7274 V{__version__}"
